@@ -190,12 +190,19 @@ def run_cross_arch_extrapolation(
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        print(f"[PhaseA-Extrap] Loading {resolved} in BF16 onto {device} (device_map='auto')...")
+        max_mem = None
+        if device.type == "cuda":
+            total_gib = int(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3))
+            # Reserve >=10 GiB VRAM headroom for single-layer autograd when model exceeds single GPU
+            max_mem = {0: f"{max(total_gib - 10, 12)}GiB", "cpu": "140GiB"}
+
+        print(f"[PhaseA-Extrap] Loading {resolved} in BF16 onto {device} (device_map='auto', max_memory={max_mem})...")
         try:
             model = AutoModelForCausalLM.from_pretrained(
                 resolved,
                 torch_dtype=torch.bfloat16,
                 device_map="auto" if device.type == "cuda" else None,
+                max_memory=max_mem,
                 low_cpu_mem_usage=True,
                 use_kernels=False,
                 trust_remote_code=True,
@@ -205,6 +212,7 @@ def run_cross_arch_extrapolation(
                 resolved,
                 torch_dtype=torch.bfloat16,
                 device_map="auto" if device.type == "cuda" else None,
+                max_memory=max_mem,
                 low_cpu_mem_usage=True,
                 trust_remote_code=True,
             )
@@ -332,8 +340,15 @@ def run_cross_arch_extrapolation(
     stage_preds: Dict[int, List[torch.Tensor]] = {1: [], 2: [], 3: []}
     ent_2bit: List[torch.Tensor] = []
 
+    use_pinned_eval = (device.type != "cuda") or (orig_exp_mb < 25000.0)
+    print(f"[PhaseA-Extrap] Eval mode -> {'pinned_stage' if use_pinned_eval else 'low_vram_streaming_hooks'}")
+
     for st in (1, 2, 3):
-        controller.pin_stage(st)
+        if use_pinned_eval:
+            controller.pin_stage(st)
+        else:
+            controller.unpin()
+            controller.set_stage(st)
         with torch.no_grad():
             for batch in eval_loader:
                 logits = _extract_logits(model(input_ids=batch["input_ids"].to(device)))
