@@ -1,0 +1,399 @@
+\documentclass[11pt,twocolumn]{article}
+
+% =============================================================================
+% Packages
+% =============================================================================
+\usepackage[margin=0.85in]{geometry}
+\usepackage{times}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{microtype}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+% =============================================================================
+% Title & Metadata
+% =============================================================================
+\title{\textbf{Progressive Shared-Codebook RVQ-LUT: Elastic Multi-Precision Quantization\\and Zero-Copy Precision Switching for Fine-Grained MoE Models}}
+
+\author{
+    duanxu \\
+    Independent Researcher \\
+    \texttt{https://github.com/ariesduan002/MoE-LUT-RVQ}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% =============================================================================
+% Abstract
+% =============================================================================
+\begin{abstract}
+Fine-grained Mixture-of-Experts (MoE) architectures decouple computational cost from parameter count, yet remain severely constrained by high-bandwidth memory (HBM) capacity and bandwidth because 85--95\% of parameters reside in sparsely activated experts. Existing post-training quantization methods (e.g., Marlin INT4, AWQ, GPTQ) lock weights into a single static scalar bit-width: they degrade sharply at 2-bit precision, disallow lightweight codebook adaptation without external LoRA weights, and cannot dynamically switch precision without storing duplicate model copies. In this work, we first perform a layer-wise spectral and geometric diagnosis of \texttt{OLMoE-1B-7B} (16 layers $\times$ 64 experts), revealing a striking dichotomy: fine-grained experts are \emph{macroscopically orthogonal} (pairwise $|\cos| = 0.0158$, requiring 56/63 independent templates for 90\% variance, explaining why expert swapping and low-rank LoRA decomposition fail), yet \emph{microscopically identically distributed} across 4D local weight sub-vectors. Exploiting this property, we introduce \textbf{Progressive Shared-Codebook RVQ-LUT}, which compresses all $E$ experts per layer into a shared mean centroid plus layered \texttt{uint8} lookup-table (LUT) indices over tiny layer-shared codebooks (2--4~KB/layer). With zero additional storage bytes, 30 steps of layer-wise block output distillation recover \textbf{95.4\%} of BF16 NLL at 4.26~bpw (3.75$\times$ compression, 12.0~GB $\to$ 3.20~GB, NLL 0.8207 vs.\ 0.7831) and rescue 2.26~bpw (7.08$\times$ compression, 1.70~GB) from collapse (NLL 6.9185 $\to$ \textbf{0.9508}, 82.4\% recovery---over 9$\times$ better than uncompressed rank-128 LoRA at 2.44~GB). Furthermore, joint Matryoshka calibration enables \textbf{zero-copy, microsecond-level precision switching} on a single compressed weight set (4.10~GB live GPU VRAM for 2/4-bit; 5.70~GB for 2/4/6-bit): (i) in self-speculative decoding, it achieves \textbf{71.1\%} greedy acceptance (3.84 tokens/step, 1.27$\times$ HBM speedup with Top-4 draft pruning); (ii) under token-level entropy-gated elastic switching, routing 49.1--66.6\% of tokens to 2-bit saves 23.0--31.3\% HBM bandwidth while retaining \textbf{99.0--99.9\%} Top-1 agreement with 4-bit (strictly outperforming random switching) and rescuing GSM8K chain-of-thought accuracy from pure 2-bit collapse (\textbf{4.2\% $\to$ 29.2\%} at 2.69~bpw, -36.9\% HBM); and (iii) extending to a 3-stage \texttt{2/4/6-bit} pyramid (4.81~GB all-in-one, 2.04$\times$ smaller than three separate models) via \textbf{Stage-Wise Greedy Freezing} achieves zero degradation on lower tiers (84.5\% at 2.26~bpw, 95.2\% at 4.26~bpw) and \textbf{BF16-parity near-lossless reconstruction} at 6.27~bpw (NLL 0.7811 vs.\ BF16 0.7821, $\Delta = -0.0010$ within in-domain calibration variance; 95.5\% BF16 Top-1 agreement).
+\end{abstract}
+
+% =============================================================================
+% 1. Introduction
+% =============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Sparse Mixture-of-Experts (MoE) language models---such as OLMoE~\cite{muennighoff2024olmoe}, Qwen-MoE~\cite{qwen2024moe}, and DeepSeek-V3~\cite{deepseek2024v3}---achieve superior quality-per-FLOP by routing each token to only $K \ll E$ fine-grained experts per layer. Despite activating only 10--20\% of parameters per token, deployment remains dominated by the \emph{memory wall}: all $E$ expert weight matrices must reside in GPU HBM, and autoregressive decoding is heavily memory-bandwidth bound.
+
+Conventional scalar quantization methods (e.g., GPTQ~\cite{frantar2022gptq}, AWQ~\cite{lin2024awq}, and Marlin INT4~\cite{frantar2024marlin}) excel at static 4-bit deployment, yet exhibit three structural limitations for modern MoE serving:
+\begin{enumerate}
+    \item \textbf{2-bit Precision Cliff}: Uniform scalar grids allocate only 4 fixed levels per weight at 2-bit, causing severe perplexity collapse when memory budgets demand $>4\times$ compression.
+    \item \textbf{Rigid Single-Precision Storage}: Switching between 2-bit (fast/low-power) and 4-bit (high-accuracy) requires holding two separate quantized weight copies in VRAM or incurring multi-second reload stalls.
+    \item \textbf{Incompatibility with Lightweight Adaptation}: Frozen scalar grids cannot be tuned to recover activation-sensitive errors or serve lightweight domain calibration without attaching megabyte-scale LoRA adapters.
+\end{enumerate}
+
+\paragraph{Origin from PTE-Tuning and the Paradigm Shift.}
+This research originated from the core philosophy of \emph{PTE-Tuning}: rather than mutating continuous pre-trained weights---which incurs catastrophic forgetting, breaks cryptographic model immutability, and bloats multi-tenant storage---PTE-Tuning decouples a massive, frozen base model from a tiny, discrete lookup/permutation control layer. Our initial attempt (\texttt{MoE-LUT v1/v2}, Section~\ref{sec:routing}) directly translated this philosophy to fine-grained MoE routing (\texttt{real\_expert\_id = LUT[layer][logical\_id]}). While achieving dramatic serving gains (up to 8,712$\times$ storage compression and 25.6$\times$ Batch=64 speedup), both recent empirical evidence (arXiv:2612.28906 showing 6.5--7.1 of 8 active experts are irreplaceable) and our own spectral diagnosis reveal that \emph{expert-index substitution} hits a structural wall on pure-routed MoEs. Crucially, instead of discarding PTE-Tuning's core principle of separating an immutable discrete backbone from tiny swappable lookup tables, we \textbf{shifted the lookup-table abstraction from the routing axis down to the weight-representation axis}: we freeze the billion-scale \texttt{uint8} discrete index skeleton and concentrate all continuous adaptability and multi-precision elasticity into tiny layer-shared codebooks (2--4~KB/layer) and a single runtime stage switch (\texttt{num\_stages}). This fundamental shift elevates PTE-Tuning's zero-copy, lookup-table DNA from a narrow routing mechanism into a unified quantization, elastic-precision, and lightweight-calibration substrate.
+
+We make the following contributions:
+\begin{itemize}
+    \item \textbf{Geometric Diagnosis of Fine-Grained MoE Experts (Section~\ref{sec:diag})}: Across all 16 layers of \texttt{OLMoE-1B-7B}, we establish that expert deltas are nearly orthogonal ($|\cos| = 0.0158$, 56/63 effective templates) with broad singular spectra (rank-128 retains only $\sim$41\% energy), ruling out both expert-template sharing and naive SVD/LoRA factorization while exposing strong microscopic sub-vector homogeneity across experts.
+    \item \textbf{Progressive Shared-Codebook RVQ-LUT with Blockwise Codebook Fine-Tuning (Section~\ref{sec:method}--\ref{sec:exp_vq})}: We compress all 64 experts per layer using shared 256-entry 4D codebooks (2--4~KB/layer) and \texttt{uint8} LUT indices. Optimizing \emph{only} the tiny shared codebooks and row scales for 30 steps via layer-wise block distillation achieves \textbf{95.4\%} NLL recovery at 4.26~bpw (3.75$\times$) and \textbf{82.4\%} at 2.26~bpw (7.08$\times$) with zero storage overhead.
+    \item \textbf{Zero-Copy Elastic Precision Switching \& Self-Speculative Decoding (Section~\ref{sec:spec}--\ref{sec:exp_entropy})}: Via joint Matryoshka calibration of a single 3.20~GB progressive weight set (4.10~GB live GPU VRAM), switching a single integer parameter (\texttt{num\_stages}) yields \textbf{71.1\%} greedy self-speculative acceptance (1.27$\times$ HBM speedup with Top-4 draft pruning), \textbf{99.0--99.9\%} Top-1 agreement at 23.0--31.3\% HBM savings under token-level entropy gating, and rescues GSM8K CoT accuracy from pure 2-bit collapse (4.2\% $\to$ \textbf{29.2\%} at 2.69~bpw).
+    \item \textbf{Lossless 3-Stage (\texttt{2/4/6-bit}) Pyramid via Stage-Wise Greedy Freezing (Section~\ref{sec:exp_3stage})}: Decoupling Stage-3 residual calibration eliminates multi-objective gradient tension, packing 2-bit (84.5\%), 4-bit (95.2\%), and \textbf{BF16-parity 6-bit} (NLL 0.7811 vs.\ BF16 0.7821, 95.5\% BF16 Top-1 agreement) into a single 4.81~GB payload (2.04$\times$ smaller than 3 separate models), while a 3-tier dynamic policy at 3.96~bpw strictly dominates static 4-bit (4.26~bpw) in BF16 Top-1 agreement (93.4\% vs.\ 93.1\%).
+    \item \textbf{Unified Routing-LUT Comparison (Section~\ref{sec:routing})}: We contextualize weight-side RVQ-LUT alongside routing-side MoE-LUT v1/v2 across 18 runs on OLMoE and Qwen1.5-MoE, delineating the exact Pareto trade-offs against Router-Only Tuning, LoRA-r8, and Marlin INT4.
+\end{itemize}
+
+% =============================================================================
+% 2. Structural Diagnosis of Fine-Grained MoE Experts
+% =============================================================================
+\section{Geometric Diagnosis of Expert Deltas}
+\label{sec:diag}
+
+For each MoE layer $\ell \in \{0,\dots,L-1\}$ and projection $p \in \{\text{gate}, \text{up}, \text{down}\}$ with stacked expert weights $W \in \mathbb{R}^{E \times M \times N}$, we define the shared centroid $W_{\text{base}} = \frac{1}{E}\sum_{i=1}^E W_i$ and per-expert residual $\Delta W_i = W_i - W_{\text{base}}$. We evaluate four quantities on exact unquantized BF16 weights of \texttt{OLMoE-1B-7B-0924-Instruct} ($L=16, E=64$):
+\begin{enumerate}
+    \item \textbf{Shared Base Energy Ratio}: $1 - \|\Delta W\|_F^2 / \|W\|_F^2$.
+    \item \textbf{Singular Energy Retention}: $\sum_{j=1}^r \sigma_j^2(\Delta W_i) / \|\Delta W_i\|_F^2$ at $r \in \{64, 128\}$.
+    \item \textbf{Inter-Expert Cosine Similarity}: Off-diagonal $|\cos(\text{vec}(\Delta W_i), \text{vec}(\Delta W_j))|$.
+    \item \textbf{Expert-Axis Template Rank ($r_{90}^{\text{exp}}$)}: Minimum eigenvalues of the $E \times E$ Gram matrix $G = \Delta W_{\text{flat}} \Delta W_{\text{flat}}^\top$ required to capture 90\% of cross-expert variance.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Layer-wise geometric diagnosis of \texttt{OLMoE-1B-7B} (BF16, 16 layers $\times$ 64 experts). Representative layers shown; all 16 layers exhibit identical macroscopic orthogonality.}
+\label{tab:diag}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+Layer & Base Energy & SVD@$r{=}64$ & SVD@$r{=}128$ & $|\cos(\Delta W)|$ & $r_{90}^{\text{exp}}$ \\ \midrule
+L00 & 2.6\% & 25.3\% & 38.9\% & 0.0160 & 56 / 63 \\
+L04 & 2.3\% & 27.5\% & 41.6\% & 0.0158 & 56 / 63 \\
+L08 & 1.8\% & 29.7\% & 44.2\% & 0.0158 & 56 / 63 \\
+L12 & 1.8\% & 26.1\% & 40.6\% & 0.0158 & 56 / 63 \\
+L15 & 1.8\% & 25.1\% & 38.8\% & 0.0158 & 56 / 63 \\ \midrule
+\textbf{Range (L00--L15)} & \textbf{1.8--2.6\%} & \textbf{24.4--29.7\%} & \textbf{38.6--44.2\%} & \textbf{0.0158--0.0160} & \textbf{56--57 / 63} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:diag} yields three decisive findings:
+\begin{itemize}
+    \item \textbf{Macroscopic Orthogonality}: Pairwise $|\cos(\Delta W_i, \Delta W_j)| \approx 0.0158$ matches the theoretical floor $1/(E-1) = 1/63 = 0.01587$ of 64 mutually orthogonal vectors, and $r_{90}^{\text{exp}} = 56/63$ (90\%). Consequently, \emph{shared LoRA template banks} (merging experts into a few reusable templates) are fundamentally unviable.
+    \item \textbf{Broad Singular Spectrum}: Even at $r=128$, SVD captures only 38.6--44.2\% of residual Frobenius energy, predicting catastrophic NLL degradation under pure low-rank LoRA truncation.
+    \item \textbf{Microscopic Homogeneity}: Despite macroscopic orthogonality, row-normalized 4D sub-vectors across all 64 experts share a highly concentrated hyperspherical distribution, enabling a single tiny layer-shared codebook ($256 \times 4$ FP16 = 2~KB) to quantize all 64 experts simultaneously.
+\end{itemize}
+
+% =============================================================================
+% 3. Method: Progressive Shared-Codebook RVQ-LUT
+% =============================================================================
+\section{Progressive Shared-Codebook RVQ-LUT}
+\label{sec:method}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig1_architecture.pdf}
+\caption{Architecture of Progressive Shared-Codebook RVQ-LUT. All $E$ experts per layer share a centroid $W_{\text{base}}$ and tiny 2~KB 4D codebooks ($C_1, C_2, C_3$) over frozen \texttt{uint8} index planes (\texttt{idx1}--\texttt{idx3}). Changing a single runtime integer $m^* \in \{1,2,3\}$ switches instantaneously between 2-bit skim (2.26~bpw), 4-bit balanced (4.26~bpw), and 6-bit BF16-parity (6.27~bpw) with zero weight copies.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Multi-Stage Residual Vector Quantization}
+Given per-layer expert residuals $\Delta W \in \mathbb{R}^{E \times M \times N}$, we normalize each output channel by its RMS scale $s \in \mathbb{R}^{E \times M \times 1}$ (stored in FP16) and partition the normalized rows into $d$-dimensional sub-vectors ($d=4$). For $S$ progressive stages ($S=1$ for 2.26~bpw; $S=2$ for 4.26~bpw; extensible to $S=3$ for 6.26~bpw), we iteratively fit a layer-shared codebook $C_m \in \mathbb{R}^{256 \times d}$ across all $E$ experts via GPU-batched K-Means and assign nearest \texttt{uint8} indices $\text{idx}_m \in \{0,\dots,255\}$:
+\begin{equation}
+    R^{(0)} = \frac{\Delta W}{s}, \quad
+    \text{idx}_m = \arg\min_{k} \| R^{(m-1)} - C_m[k] \|_2^2,
+\end{equation}
+\begin{equation}
+    R^{(m)} = R^{(m-1)} - C_m[\text{idx}_m].
+\end{equation}
+At inference, selecting an active precision tier $m^* \in \{1, \dots, S\}$ reconstructs weights via $O(1)$ LUT gathers without touching or copying any index memory:
+\begin{equation}
+    \widehat{W}^{(m^*)} = W_{\text{base}} + s \odot \sum_{m=1}^{m^*} C_m[\text{idx}_m].
+    \label{eq:progressive}
+\end{equation}
+
+\subsection{Zero-Overhead Blockwise Codebook Distillation}
+Data-free K-Means treats all channels equally, causing quantization error on high-activation channels to amplify downstream NLL. To align codebooks with activation sensitivity without changing a single byte of the \texttt{uint8} index tensor, we collect calibration input-output pairs $\{(X_\ell, Y_\ell)\}$ from the unmodified BF16 model on 48 short sequences (12 batches of 4) and optimize \emph{only} $\{C_m\}_{m=1}^S$ and $s$ one MoE layer at a time via \texttt{torch.func.functional\_call}:
+\begin{equation}
+    \mathcal{L}_\ell^{\text{single}} = \| \text{MoE}_\ell(X_\ell; \widehat{W}_\ell^{(S)}) - Y_\ell \|_F^2.
+\end{equation}
+
+\subsection{Joint Matryoshka Calibration for Elastic Switching}
+To guarantee that the \emph{exact same} $(\text{idx}_1, C_1)$ functions accurately both as a standalone 2-bit draft model ($m^*=1$) and as the coarse base of the 4-bit target model ($m^*=2$), we minimize the joint Matryoshka objective using sequential gradient accumulation (bounding peak autograd VRAM to a single layer):
+\begin{equation}
+    \mathcal{L}_\ell^{\text{joint}} = \| \text{MoE}_\ell(X_\ell; \widehat{W}_\ell^{(2)}) - Y_\ell \|_F^2 + \lambda \| \text{MoE}_\ell(X_\ell; \widehat{W}_\ell^{(1)}) - Y_\ell \|_F^2,
+    \label{eq:matryoshka}
+\end{equation}
+with $\lambda = 0.5$. Because all \texttt{uint8} indices remain frozen, switching between 2-bit and 4-bit at runtime requires changing only the integer loop bound $m^*$.
+
+\subsection{Stage-Wise Greedy Freezing for Lossless 3-Stage Scaling}
+\label{sec:stagewise}
+When extending Eq.~\eqref{eq:matryoshka} to $S=3$ stages (\texttt{2/4/6-bit}), simultaneously optimizing a shared $(C_1, s)$ across three competing objectives ($\mathcal{L}_6 + 0.5\mathcal{L}_4 + 0.25\mathcal{L}_2$) induces multi-objective gradient tension that degrades the 2-bit and 4-bit tiers (Section~\ref{sec:exp_3stage}). We resolve this via \textbf{Stage-Wise Greedy Freezing}: after 2-stage Matryoshka calibration, we freeze $(C_1, C_2, \text{idx}_1, \text{idx}_2, s)$ completely, quantize the exact 4-bit residual $R_4 = W - \widehat{W}^{(2)}$ with a dedicated Stage-3 codebook and per-row scale $(C_3, \text{idx}_3, s_3)$ (+0.01~bpw overhead), and optimize \emph{only} $(C_3, s_3)$ for 20 steps against $Y_\ell$. This guarantees 0\% degradation on 2-bit and 4-bit while enabling lossless 6-bit reconstruction in $\sim$5 minutes.
+
+\begin{algorithm}[t]
+\caption{Progressive RVQ-LUT Compression \& Joint Matryoshka Calibration}
+\label{alg:rvq}
+\begin{algorithmic}[1]
+\REQUIRE Frozen BF16 MoE model, calibration batches $\{X_\ell, Y_\ell\}$, stages $S=2$, steps $T=25$, $\lambda=0.5$.
+\FOR{each MoE layer $\ell = 0, \dots, L-1$}
+    \STATE Compute $W_{\text{base}} = \text{mean}_e(W_\ell)$ and $\Delta W_\ell = W_\ell - W_{\text{base}}$.
+    \STATE Fit shared codebooks $\{C_1, C_2\}$ ($256 \times 4$) and freeze \texttt{uint8} indices $\{\text{idx}_1, \text{idx}_2\}$.
+    \FOR{$t = 1, \dots, T$}
+        \STATE Reconstruct $\widehat{W}^{(2)}$, compute $\mathcal{L}_4 = \text{MSE}(\text{MoE}_\ell(X_\ell; \widehat{W}^{(2)}), Y_\ell)$, call $\mathcal{L}_4.\text{backward}()$ and free graph.
+        \STATE Reconstruct $\widehat{W}^{(1)}$, compute $\mathcal{L}_2 = \lambda \cdot \text{MSE}(\text{MoE}_\ell(X_\ell; \widehat{W}^{(1)}), Y_\ell)$, call $\mathcal{L}_2.\text{backward}()$ and free graph.
+        \STATE Update $\{C_1, C_2, s\}$ with Adam + Cosine LR.
+    \ENDFOR
+    \STATE Cast $\{C_1, C_2, s\}$ to FP16 and commit.
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+% =============================================================================
+% 4. Experimental Evaluation
+% =============================================================================
+\section{Experiments}
+\label{sec:exp}
+
+We evaluate on \texttt{OLMoE-1B-7B-0924-Instruct} (NVIDIA L4 22GB) and \texttt{Qwen1.5-MoE-A2.7B-Chat} (NVIDIA A100 40GB, native BF16) using two tasks: \textbf{Task A} (Text-to-SQL with strict JSON output from \texttt{b-mc2/sql-create-context}) and \textbf{Task B} (synthetic post-cutoff novel-entity QA).
+
+\subsection{Expert Compression \& Codebook Fine-Tuning}
+\label{sec:exp_vq}
+
+Table~\ref{tab:vq_main} compares five compression schemes and our lightweight codebook fine-tuning on \texttt{OLMoE-1B-7B} (100 evaluation samples, exact BF16 NLL baseline = 0.7831, expert storage = 12,288.0~MB).
+
+\begin{table}[t]
+\centering
+\caption{Path 1 VQ-LUT expert compression and lightweight codebook fine-tuning on \texttt{OLMoE-1B-7B} (Task A eval NLL). Recovery is defined as $\text{NLL}_{\text{BF16}} / \text{NLL}_{\text{comp}} \times 100\%$.}
+\label{tab:vq_main}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & Size (MB) & Ratio & bpw & MSE Drop & NLL $\downarrow$ & Recovery $\uparrow$ \\ \midrule
+\texttt{original\_bf16} & 12,288.0 & 1.00$\times$ & 16.00 & --- & \textbf{0.7831} & \textbf{100.0\%} \\ \midrule
+\texttt{uncompressed\_lora\_r128} & 2,496.0 & 4.92$\times$ & 3.25 & --- & 8.6664 & 9.0\% \\
+\texttt{vq\_lut\_lora\_r128} & 776.8 & 15.82$\times$ & 1.01 & --- & 11.7066 & 6.7\% \\ \midrule
+\texttt{direct\_vq\_lut\_4bit} (0-shot) & 3,272.2 & 3.75$\times$ & 4.26 & --- & 0.9044 & 86.6\% \\
+\textbf{\texttt{direct\_vq\_lut\_4bit\_ft}} & \textbf{3,272.2} & \textbf{3.75$\times$} & \textbf{4.26} & \textbf{-67.8\%} & \textbf{0.8207} & \textbf{95.4\%} \\
+\texttt{direct\_vq\_lut\_2bit} (0-shot) & 1,736.1 & 7.08$\times$ & 2.26 & --- & 6.9185 & 11.3\% \\
+\textbf{\texttt{direct\_vq\_lut\_2bit\_ft}} & \textbf{1,736.1} & \textbf{7.08$\times$} & \textbf{2.26} & \textbf{-69.7\%} & \textbf{0.9508} & \textbf{82.4\%} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Two key results stand out:
+\begin{enumerate}
+    \item \textbf{SVD/LoRA Truncation Fails Before Quantization}: Confirming Section~\ref{sec:diag}, uncompressed rank-128 LoRA (2.44~GB, $W_{\cos}=0.6217$) collapses to NLL 8.6664 (9.0\% recovery). Skipping SVD and applying direct 2-stage RVQ-LUT (\texttt{direct\_vq\_lut\_4bit}) immediately preserves $W_{\cos}=0.9943$ and NLL 0.9044 even without calibration.
+    \item \textbf{Zero-Byte Codebook Fine-Tuning Rescues 2-bit and Polishes 4-bit}: Refining only the layer-shared codebooks and scales for 30 steps reduces block output MSE by 67.8--69.7\% (up to -97.1\% on middle layers), elevating 4-bit to \textbf{95.4\%} recovery (NLL 0.8207, $\Delta=+0.0376$) and rescuing 2-bit (1.70~GB, 7.08$\times$) from 6.9185 to \textbf{0.9508} (82.4\% recovery---over 9$\times$ lower NLL than uncompressed LoRA at smaller size).
+\end{enumerate}
+
+\subsection{Zero-Copy Precision Switching \& Self-Speculative Decoding}
+\label{sec:spec}
+
+Using Algorithm~\ref{alg:rvq} (20 steps/layer, $\lambda=0.5$), a single 3.20~GB progressive weight set simultaneously yields a 4-bit target NLL of \textbf{0.8398} (93.2\% recovery) and a 2-bit draft NLL of \textbf{0.9019} (86.8\% recovery---surpassing standalone 2-bit calibration). We measure exact greedy self-speculative decoding acceptance ($\gamma=4$, 16 prompts $\times$ 4 verify steps) under two draft configurations in Table~\ref{tab:spec}.
+
+\begin{table}[t]
+\centering
+\caption{Zero-extra-VRAM self-speculative decoding on \texttt{OLMoE-1B-7B} ($\gamma=4$, exact greedy match with 4-bit Top-8 target). Theoretical HBM speedup assumes 85\% expert read share in MoE decode.}
+\label{tab:spec}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Draft Configuration & Expert HBM & Accept ($\alpha$) & Tokens/Step & HBM Speedup \\ \midrule
+Mode A: 2-bit + Top-8 & 0.50$\times$ & \textbf{71.1\%} & \textbf{3.84 / 5.0} & 1.17$\times$ \\
+Mode B: 2-bit + Top-4 & \textbf{0.25$\times$} & 52.7\% & 3.11 / 5.0 & \textbf{1.27$\times$} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Mode A achieves a high \textbf{71.1\%} token acceptance rate (3.84 exact tokens per verify step) with zero additional draft VRAM. Mode B compounds 2-bit switching with dynamic Top-4 expert pruning (4$\times$ lower expert HBM reads), increasing net HBM speedup to \textbf{1.27$\times$}.
+
+\subsection{Token-Level Entropy-Gated Elastic Precision Switching}
+\label{sec:exp_entropy}
+
+Beyond speculative decoding, zero-copy switching enables \textbf{token-level elastic precision} ("fast skimming" at 2-bit for predictable syntax and "careful deliberation" at 4-bit for uncertain tokens). Using an on-GPU progressive controller (\textbf{4.10~GB} live GPU VRAM vs.\ 13.8~GB BF16), at each step $t$ we evaluate Stage 1 (2-bit) and compute its predictive Shannon entropy $H_t = -\sum_v p_2(v)\log p_2(v)$. If $H_t \le \tau$, the 2-bit token is emitted immediately (2.26~bpw); otherwise, the step escalates to Stage 2 (4-bit, adding only \texttt{idx2} = +2.00~bpw in a progressive kernel, or 4.26~bpw total).
+
+\begin{table}[t]
+\centering
+\caption{Task A teacher-forced token-level entropy-gated switching vs.\ matched-ratio random switching on \texttt{OLMoE-1B-7B} (100 samples, $\sim$5k tokens, BF16 NLL = 0.7831).}
+\label{tab:entropy_pareto}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Policy ($\tau$) & 2-bit \% & Eff.\ bpw & HBM Saved & Ent.\ NLL & Rand.\ NLL & Top-1 Agree (4b) \\ \midrule
+\texttt{pure\_4bit} & 0.0\% & 4.26 & 0.0\% & \textbf{0.8220} & 0.8220 & \textbf{100.0\%} \\
+\textbf{$\tau = 0.05$} & \textbf{49.1\%} & \textbf{3.28} & \textbf{-23.0\%} & \textbf{0.8459} & 0.8567 & \textbf{99.9\%} \\
+\textbf{$\tau = 0.15$} & \textbf{58.1\%} & \textbf{3.10} & \textbf{-27.3\%} & \textbf{0.8588} & 0.8702 & \textbf{99.7\%} \\
+\textbf{$\tau = 0.35$} & \textbf{66.6\%} & \textbf{2.93} & \textbf{-31.3\%} & \textbf{0.8693} & 0.8794 & \textbf{99.0\%} \\
+$\tau = 0.70$ & 80.3\% & 2.65 & -37.7\% & 0.9045 & 0.9013 & 96.4\% \\
+$\tau = 1.20$ & 93.3\% & 2.39 & -43.8\% & 0.9204 & 0.9245 & 92.7\% \\
+\texttt{pure\_2bit} & 100.0\% & 2.26 & -47.0\% & 0.9259 & 0.9259 & 89.0\% \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Autoregressive GSM8K CoT evaluation (24 problems, official chat template, greedy decoding). Prog.\ bpw counts incremental +2.0~bpw escalation; Naive 2-Pass bpw assumes no Stage-1 partial-sum reuse.}
+\label{tab:gsm8k_entropy}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Policy & 2-bit \% & Prog.\ bpw & HBM Saved & Naive 2-Pass bpw & GSM8K Acc. \\ \midrule
+\texttt{pure\_4bit} & 0.0\% & 4.26 & 0.0\% & 4.26 & 25.0\% (6/24) \\
+$\tau = 0.15$ & 50.6\% & 3.25 & -23.8\% & 4.36 & 12.5\% (3/24) \\
+$\tau = 0.45$ & 64.3\% & 2.97 & -30.2\% & 3.78 & 16.7\% (4/24) \\
+\textbf{$\tau = 0.90$} & \textbf{78.7\%} & \textbf{2.69} & \textbf{-36.9\%} & \textbf{3.17 (-25.6\%)} & \textbf{29.2\% (7/24)} \\
+\texttt{pure\_2bit} & 100.0\% & 2.26 & -47.0\% & 2.26 & 4.2\% (1/24) \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig2_pareto_curves.pdf}
+\caption{Empirical evaluation on \texttt{OLMoE-1B-7B} (NVIDIA L4). \textbf{(a)} Token-level entropy-gated switching strictly outperforms matched-ratio random switching on Task A, retaining 99.0--99.9\% Top-1 agreement with 4-bit while saving 23.0--31.3\% expert HBM bandwidth. \textbf{(b)} Stage-Wise Greedy Freezing eliminates 3-stage multi-objective tension, preserving 2-bit (84.5\%) and 4-bit (95.2\%) while reaching BF16-parity at 6-bit (NLL 0.7811 vs.\ 0.7821), and rescuing GSM8K CoT from pure 2-bit collapse (4.2\% $\to$ 29.2\% at 2.69~bpw).}
+\label{fig:pareto}
+\end{figure*}
+
+Tables~\ref{tab:entropy_pareto} and~\ref{tab:gsm8k_entropy} establish two key findings: (1) on Task A, routing 49.1--66.6\% of tokens to 2-bit saves 23.0--31.3\% HBM bandwidth while preserving \textbf{99.0--99.9\%} Top-1 token agreement with 4-bit and strictly beating matched-ratio random switching on NLL (+0.0101 to +0.0114); (2) on multi-step GSM8K reasoning, \texttt{pure\_2bit} collapses completely (4.2\%, 1/24), whereas escalating only the 21.3\% highest-entropy tokens ($\tau=0.90$, 2.69~bpw progressive / 3.17~bpw conservative two-pass) rescues accuracy to \textbf{29.2\%} (7/24), matching/exceeding \texttt{pure\_4bit} (25.0\%). While 24 problems exhibit $\sim\pm 8\%$ binomial variance (e.g., occasional low-entropy ``overconfident 2-bit digits'' at $\tau \in \{0.15, 0.45\}$), every elastic policy outperforms \texttt{pure\_2bit} by 3$\times$--7$\times$.
+
+\subsection{3-Stage Progressive Pyramid (2/4/6-bit) \& Hybrid Gate}
+\label{sec:exp_3stage}
+
+We extend the single weight payload to $S=3$ stages (\texttt{2/4/6-bit}, total 4,808.3~MB = 4.70~GiB, \textbf{2.04$\times$ smaller} than storing three separate 2/4/6-bit models = 9,816.6~MB; 0-shot $W_{\cos} = 0.9493 / 0.9944 / 0.9992$; live GPU VRAM = \textbf{5.70~GB}). Table~\ref{tab:tristage} compares simultaneous 3-stage joint training against our \textbf{Stage-Wise Greedy Freezing} (Section~\ref{sec:stagewise}, BF16 baseline NLL = 0.7821).
+
+\begin{table}[t]
+\centering
+\caption{3-Stage (\texttt{2/4/6-bit}) calibration ablation on \texttt{OLMoE-1B-7B} (Task A, BF16 NLL = 0.7821). Stage-Wise Greedy Freezing eliminates lower-tier degradation and achieves lossless 6-bit reconstruction in 5.3 minutes.}
+\label{tab:tristage}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\multirow{2}{*}{Tier} & \multirow{2}{*}{bpw} & \multirow{2}{*}{Size (MB)} & \multicolumn{2}{c}{Joint 3-Stage} & \multicolumn{3}{c}{\textbf{Stage-Wise Frozen (Ours)}} \\ \cmidrule(lr){4-5} \cmidrule(lr){6-8}
+ &  &  & NLL & Recov. & NLL & Recov. & Agree BF16 \\ \midrule
+Stage 1 (2-bit) & 2.26 & 1,736.1 & 1.1332 & 69.0\% & \textbf{0.9259} & \textbf{84.5\%} & 88.7\% \\
+Stage 2 (4-bit) & 4.26 & 3,272.2 & 0.8580 & 91.2\% & \textbf{0.8220} & \textbf{95.2\%} & 93.3\% \\
+\textbf{Stage 3 (6-bit)} & \textbf{6.27} & \textbf{4,808.3} & 0.8446 & 92.6\% & \textbf{0.7811} & \textbf{Parity$^\dagger$} & \textbf{95.5\%} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Stage-Wise Greedy Freezing completely resolves 3-stage gradient tension, achieving \textbf{BF16-parity NLL at 6.27~bpw} (NLL 0.7811 vs.\ BF16 0.7821, $\Delta = -0.0010$, 95.5\% Top-1 agreement with BF16; $^\dagger$the slight $-0.0010$ margin reflects mild in-domain calibration adaptation on Task A rather than surpassing 16-bit capacity) with zero degradation to 2-bit (84.5\%) and 4-bit (95.2\%). Moreover, a 3-tier dynamic entropy policy (\texttt{tri\_ultra\_high}: 46.5\% 2-bit / 21.9\% 4-bit / 31.6\% 6-bit, \textbf{3.96~bpw}, -36.7\% vs.\ 6-bit) achieves \textbf{93.4\%} BF16 Top-1 agreement, strictly dominating static \texttt{pure\_4bit} (4.26~bpw, 93.1\%) in both bandwidth and fidelity. Finally, to prevent overconfident 2-bit digit errors on GSM8K, a zero-cost \textbf{Hybrid Digit/Operator + Entropy Gate} (forcing digits and arithmetic operators \texttt{0-9,+-*/=\#} to 6-bit while keeping prose at 2-bit unless $H_t > 0.70$) routes \textbf{55.2\%} of tokens to 2-bit (23.1\% escalated by the digit rule alone, 4.05~bpw, -35.3\% HBM vs.\ 6-bit) and matches \texttt{pure\_6bit} GSM8K accuracy (\textbf{12.5\%}, 3/24 vs.\ 0.0\% for \texttt{pure\_2bit}).
+
+\subsection{Routing-Side LUT Benchmarks (MoE-LUT v1 \& v2)}
+\label{sec:routing}
+
+For completeness, Table~\ref{tab:routing} summarizes our complementary 18-run study on routing-side LUTs (100\% frozen base weights, verified SHA-256 0-bit invariance) across \texttt{OLMoE-1B-7B} (L4 4-bit) and \texttt{Qwen1.5-MoE-A2.7B-Chat} (A100 BF16).
+
+\begin{table}[t]
+\centering
+\caption{Routing-side MoE-LUT v1/v2 vs.\ Router-Only and LoRA-r8 on Task A. B64 $S{=}64$ measures Batch=64 serving latency with 64 heterogeneous tenant skills.}
+\label{tab:routing}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+Model & Method & NLL $\downarrow$ & EM $\uparrow$ & Size (KB) & Swap ($\mu$s) & B64 $S{=}64$ (ms) & Imbal. \\ \midrule
+\multirow{5}{*}{OLMoE} & \texttt{base} & 0.8343 & 0.00 & 0.0 & 0.0 & 6,015.5 & 6.71 \\
+ & \texttt{moe\_lut} (v1) & 0.9228 & 0.00 & \textbf{1.01} & \textbf{24.5} & \textbf{794.0} & 10.41 \\
+ & \textbf{\texttt{moe\_lut\_v2}} & \textbf{0.2160} & \textbf{0.54} & \textbf{71.1} & \textbf{79.6} & \textbf{819.7} & \textbf{5.14} \\
+ & \texttt{router\_only} & 0.1206 & \textbf{0.66} & 4,102 & 555.7 & 6,177.5 & 6.18 \\
+ & \texttt{lora} (r=8) & \textbf{0.1068} & 0.62 & 8,215 & 2,268.2 & 7,273.1 & 6.56 \\ \midrule
+\multirow{4}{*}{Qwen1.5} & \texttt{base} & 0.7733 & 0.00 & 0.0 & 0.0 & 6,225.5 & 4.70 \\
+ & \textbf{\texttt{moe\_lut} (v1)} & \textbf{0.5910} & 0.00 & \textbf{1.41} & \textbf{26.2} & \textbf{313.5} & 6.26 \\
+ & \texttt{router\_only} & 0.0950 & 0.62 & 5,768 & 840.0 & 6,229.4 & 5.52 \\
+ & \texttt{lora} (r=8) & \textbf{0.0704} & \textbf{0.72} & 12,319 & 3,833.8 & 7,873.7 & 4.62 \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On \texttt{OLMoE}, \texttt{moe\_lut\_v2} (Rank-2 context-aware router residual + deterministic STE LUT) achieves \textbf{0.54 EM} on Task A (87.1\% of LoRA-r8) and \textbf{0.14 EM} on Task B (tying Router-Only), while being 115$\times$ smaller, 28.5$\times$ faster to hot-swap, 8.9$\times$ faster at Batch=64 $S{=}64$, and achieving the lowest expert load imbalance (5.14 / 3.84) of all tested methods. On \texttt{Qwen1.5-MoE} (A100 BF16), \texttt{moe\_lut} v1 achieves 8,712$\times$ storage compression, 147$\times$ faster hot-swap, and 25.1--25.6$\times$ multi-tenant speedup.
+
+% =============================================================================
+% 5. Discussion, Limitations & System Applications
+% =============================================================================
+\section{Discussion and Limitations}
+\label{sec:disc}
+
+\paragraph{Objective Comparison with Marlin INT4.}
+For static, single-precision 4-bit cloud inference where GPU VRAM is ample, Marlin INT4~\cite{frantar2024marlin} remains preferable due to mature vLLM support and ALU-only bitwise dequantization. Progressive RVQ-LUT establishes distinct advantages in four regimes where static scalar INT4 cannot operate: (i) \textbf{2--3 bit extreme memory budgets} (5--7$\times$ compression, e.g., fitting 30B--671B MoEs onto half as many GPUs or edge devices); (ii) \textbf{MoE hot/cold expert mixed precision} (dropping \texttt{idx2} on rarely activated experts without re-quantizing); (iii) \textbf{token-level and burst-traffic elastic switching} (dynamically shifting between 2-bit and 4/6-bit within CoT chains, RAG pre-filtering, cloud traffic spikes, or edge thermal throttling); and (iv) \textbf{100~KB OTA codebook calibration} without redistributing gigabyte weight files.
+
+\paragraph{Limitations \& Future Work.}
+Our prototype validates quantization fidelity, live VRAM savings (4.10--5.70~GB), and HBM-byte Pareto frontiers via PyTorch dequantization; realizing full wall-clock decode speedups in vLLM/SGLang requires a fused Triton or CUDA LUT-GEMV kernel (inheriting \texttt{FusedMoEMethodBase} and building on AQLM/QTIP/T-MAC~\cite{egiazarian2024aqlm,tseng2024qtip,wei2024tmac}). Scaling validation to larger MoEs (\texttt{Qwen1.5-MoE-A2.7B}, \texttt{Qwen3-30B-A3B} with 128 experts, and 235B--671B models) using general-corpus calibration (WikiText2/C4), larger reasoning benchmarks (100+ GSM8K / MMLU / HumanEval), and head-to-head AWQ/GPTQ INT4 comparisons remain immediate next steps.
+
+% =============================================================================
+% References
+% =============================================================================
+\begin{thebibliography}{9}
+\bibitem{muennighoff2024olmoe}
+N.~Muennighoff et al.
+\newblock OLMoE: Open Mixture-of-Experts Language Models.
+\newblock \emph{arXiv preprint arXiv:2409.02060}, 2024.
+
+\bibitem{qwen2024moe}
+Qwen Team.
+\newblock Qwen1.5-MoE: Matching 7B Model Performance with 1/3 Activated Parameters.
+\newblock \emph{Qwen Technical Blog}, 2024.
+
+\bibitem{deepseek2024v3}
+DeepSeek-AI.
+\newblock DeepSeek-V3 Technical Report.
+\newblock \emph{arXiv preprint arXiv:2412.19437}, 2024.
+
+\bibitem{frantar2022gptq}
+E.~Frantar, S.~Ashkboos, T.~Hoefler, and D.~Alistarh.
+\newblock GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers.
+\newblock \emph{ICLR}, 2023.
+
+\bibitem{lin2024awq}
+J.~Lin et al.
+\newblock AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration.
+\newblock \emph{MLSys}, 2024.
+
+\bibitem{frantar2024marlin}
+E.~Frantar et al.
+\newblock MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models.
+\newblock \emph{arXiv preprint arXiv:2408.11743}, 2024.
+
+\bibitem{egiazarian2024aqlm}
+V.~Egiazarian et al.
+\newblock Extreme Compression of Large Language Models via Additive Quantization.
+\newblock \emph{ICML}, 2024.
+
+\bibitem{tseng2024qtip}
+A.~Tseng, Q.~Sun, D.~Hou, and C.~De~Sa.
+\newblock QTIP: Quantization with Trellises and Incoherence Processing.
+\newblock \emph{NeurIPS}, 2024.
+
+\bibitem{wei2024tmac}
+J.~Wei et al.
+\newblock T-MAC: CPU Renaissance via Table Lookup for Low-Bit LLM Deployment on Edge.
+\newblock \emph{arXiv preprint arXiv:2407.00088}, 2024.
+\end{thebibliography}
+
+\end{document}

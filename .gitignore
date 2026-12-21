@@ -1,0 +1,20 @@
+# Python & venv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Local outputs & caches
+outputs/
+hf_cache/
+local_models/
+*.pt
+*.bin
+*.safetensors
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

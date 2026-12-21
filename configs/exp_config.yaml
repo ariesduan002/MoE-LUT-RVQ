@@ -1,0 +1,150 @@
+# =============================================================================
+# MoE-LUT (Mixture-of-Experts Lookup-Table Tuning) Experiment Configuration
+# =============================================================================
+
+project:
+  name: "MoE_LUT_Experiment"
+  seed: 42
+  output_dir: "./outputs"  # On Colab, override to /content/drive/MyDrive/MoE_LUT_Experiment/outputs
+
+model:
+  # Active model (can be overridden via CLI `--stage stage1_olmoe|stage2_qwen15|stage3_qwen30b`)
+  name_or_path: "allenai/OLMoE-1B-7B-0924-Instruct"
+  # Precision mode:
+  #   - "4bit" : NF4 4-bit quantization (for Colab L4 24GB debugging / 30B A100 safe run)
+  #   - "bf16" : Native BFloat16 (for Colab A100 80GB formal experiments)
+  #   - "fp32" : CPU Mock / unit testing
+  precision_mode: "4bit"
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_compute_dtype: "bfloat16"
+  bnb_4bit_use_double_quant: true
+  trust_remote_code: true
+  attn_implementation: "sdpa"
+
+# -----------------------------------------------------------------------------
+# Three-Stage Experimental Matrix Presets (select via `train.py --stage <name>`)
+# -----------------------------------------------------------------------------
+stages:
+  # Stage 1: Pure-Routed Fine-Grained MoE Anchor (16L x 64E, Top-8, NO Shared Expert -> ~1.0 KB LUT)
+  stage1_olmoe:
+    model_name: "allenai/OLMoE-1B-7B-0924-Instruct"
+    default_precision_l4: "4bit"
+    default_precision_a100: "bf16"
+    batch_size: 4
+    grad_accum_steps: 4
+    eval_batch_size: 8
+    multi_tenant_seq_len: 128
+    methods: ["base", "moe_lut", "router_only", "lora"]
+    tasks: ["task_a", "task_b"]
+
+  # Stage 2: Shared + Routed Fine-Grained MoE (24L x 60E, Top-4 + Shared Expert -> ~1.4 KB LUT)
+  stage2_qwen15:
+    model_name: "Qwen/Qwen1.5-MoE-A2.7B-Chat"
+    default_precision_l4: "4bit"
+    default_precision_a100: "bf16"
+    batch_size: 4
+    grad_accum_steps: 4
+    eval_batch_size: 8
+    multi_tenant_seq_len: 128
+    methods: ["base", "moe_lut", "router_only", "lora"]
+    tasks: ["task_a", "task_b"]
+
+  # Stage 3: High-Sparsity 30B SOTA Scaling Proof (48L x 128E, Top-8, NO Shared Expert -> ~6.0 KB LUT)
+  stage3_qwen30b:
+    model_name: "Qwen/Qwen3-30B-A3B"
+    default_precision_l4: "4bit"
+    default_precision_a100: "bf16"   # Native BF16 (~61 GB) fits cleanly on A100 80GB!
+    batch_size: 2
+    grad_accum_steps: 8
+    eval_batch_size: 4
+    multi_tenant_seq_len: 64
+    methods: ["base", "moe_lut"]
+    tasks: ["task_a"]
+
+moe_lut:
+  # Diagonal logit bias so step-0 argmax is exact identity permutation: LUT[l][i] == i
+  # 1.5 preserves zero initial degradation while allowing STE gradients to flip experts.
+  init_diag_bias: 1.5
+  # Gumbel-Softmax + Straight-Through Estimator (STE) temperature schedule
+  gumbel_tau_start: 1.5
+  gumbel_tau_end: 0.2
+  gumbel_tau_schedule: "cosine"  # "cosine" | "linear" | "constant"
+  gumbel_hard: true
+  use_gumbel_noise: true
+  # Auxiliary load-balancing penalty to prevent expert collapse
+  load_balance_coef: 0.02
+  # Optional entropy regularization on LUT rows (0.0 disables)
+  entropy_reg_coef: 0.0
+  # Top-k override (null = auto-detect from model.config)
+  top_k: null
+
+moe_lut_v2:
+  # Context-aware Rank-r router residual + deterministic STE discrete LUT
+  rank: 2
+  lora_alpha: 4.0
+  use_lut: true
+  init_diag_bias: 2.5
+  gumbel_tau_start: 0.5
+  gumbel_tau_end: 0.1
+  gumbel_tau_schedule: "cosine"
+  load_balance_coef: 0.01
+  top_k: null
+
+baselines:
+  router_only:
+    # Substring patterns for router/gate parameters to unfreeze
+    unfreeze_patterns: ["mlp.gate", "block_sparse_moe.gate", "router"]
+  lora:
+    r: 8
+    lora_alpha: 16
+    lora_dropout: 0.05
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+
+datasets:
+  use_mock_data: false  # Set true for offline / CPU testing
+  task_a:
+    name: "task_a_sql_json"
+    hf_dataset: "b-mc2/sql-create-context"
+    split: "train"
+    max_train_samples: 800
+    max_eval_samples: 150
+    max_seq_length: 512
+  task_b:
+    name: "task_b_new_knowledge"
+    hf_dataset: null  # Uses deterministic synthetic post-cutoff QA benchmark by default
+    max_train_samples: 800
+    max_eval_samples: 150
+    max_seq_length: 384
+
+training:
+  method: "moe_lut"  # "base" | "moe_lut" | "router_only" | "lora"
+  task: "task_a"     # "task_a" | "task_b"
+  epochs: 3
+  batch_size: 4
+  grad_accum_steps: 4
+  # Learning rates per method (MoE-LUT logits typically converge best with 5e-2 ~ 1e-1)
+  lr_by_method:
+    moe_lut: 8.0e-2
+    moe_lut_v2: 5.0e-3
+    router_only: 5.0e-4
+    lora: 2.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  log_every_steps: 10
+  save_every_epoch: true
+
+evaluation:
+  eval_batch_size: 8
+  max_new_tokens: 96
+  generate_em_samples: 50  # Number of eval samples for autoregressive Exact Match
+  # System efficiency & Batch=64 heterogeneous multi-tenant benchmark
+  multi_tenant:
+    batch_size: 64
+    num_skills: 8
+    skill_sweep: [1, 8, 64]
+    seq_len: 128
+    warmup_iters: 5
+    bench_iters: 20
+    hot_swap_iters: 100
+    tenant_scaling_counts: [1, 64, 1000, 10000]
