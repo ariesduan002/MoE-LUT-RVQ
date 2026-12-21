@@ -88,7 +88,7 @@ def _build_wikitext2_batches(
     from datasets import load_dataset
 
     def _pack_split(split_name: str, max_batches: int) -> List[Dict[str, torch.Tensor]]:
-        ds = load_dataset("wikitext", "wikitext-2-raw-v1", split=split_name)
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split_name)
         text = "\n\n".join(row["text"] for row in ds if row["text"].strip())
         enc = tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
         needed_seqs = max_batches * batch_size
