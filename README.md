@@ -21,6 +21,11 @@ This repository contains the complete experimental codebase, diagnostic tools, u
    - A 3-tier dynamic policy at **`3.96 bpw`** achieves **`93.4%`** BF16 Top-1 agreement, strictly dominating static 4-bit (`4.26 bpw`, `93.1%`).
 4. **Zero-Extra-VRAM Self-Speculative Decoding (`scripts/eval_rvq_speculative.py`)**:
    - `2-bit` Draft → `4-bit` Verify on a single `3.20 GB` weight set achieves **`71.1%`** exact greedy acceptance (`3.84/5` tokens/step; `1.27×` theoretical HBM speedup with Top-4 draft pruning).
+5. **Triton Fused Precomputed-LUT MoE GEMV Kernel (`src/triton_rvq_lut.py`, NVIDIA L4)**:
+   - Exploiting inner-product linearity ($\langle x_{kv}, C_m[\text{idx}_m] \rangle = T_m[kv, \text{idx}_m]$, zero multiplications in the GEMV loop), achieves exact parity ($\cos = 1.0000$), **`19.2×–33.1×`** faster than unfused PyTorch dequantization, and **`1.58×` (6-bit) / `2.03×` (4-bit) / `2.58×` (entropy-gated) / `2.99×` (2-bit) / `3.38×–3.86×` (2-bit Top-4)** real wall-clock speedups over FP16 active-expert BMM.
+6. **Cross-Architecture & 128-Expert General-Corpus Scaling (`scripts/eval_streaming_3stage_general.py`, WikiText-2 PPL)**:
+   - **`Qwen1.5-MoE-A2.7B-Chat`** (14.3B, 24L × 60E + shared expert): **14.74 GB** live 3-tier VRAM (vs. 28.6 GB BF16) → WikiText-2 PPL `11.97` (BF16) → **`12.42`** (6-bit, 98.5% NLL recovery) / **`12.84`** (4-bit, 97.2%) / `18.13` (2-bit, 85.7%).
+   - **`Qwen3-30B-A3B`** (30.5B, 48L × **128E**): **24.29 GB** live 3-tier VRAM (vs. 61.1 GB BF16; **7.49×** at 2-bit) → WikiText-2 PPL `13.53` (BF16) → **`14.15`** (6-bit, 98.3% NLL recovery, **89.9%** BF16 Top-1 agree) / **`15.35`** (4-bit, 95.4%) — zero codebook saturation at 128 experts, with 3-tier dynamic `4.05 bpw` outperforming static 4-bit (`4.26 bpw`) in BF16 Top-1 agreement (`84.8%` vs. `82.5%`).
 
 ---
 
