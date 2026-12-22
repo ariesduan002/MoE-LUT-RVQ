@@ -128,11 +128,20 @@ class _RouterCapture:
 
 
 def _crop_kv_cache(past_kv: Any, new_len: int) -> Any:
-    """Crop HuggingFace DynamicCache or legacy tuple KV cache to exact length new_len."""
+    """Crop HuggingFace DynamicCache (v4/v5) or legacy tuple KV cache to exact length new_len."""
     if past_kv is None:
         return None
+    if hasattr(past_kv, "crop") and hasattr(past_kv, "get_seq_length"):
+        cur_len = int(past_kv.get_seq_length())
+        n_remove = cur_len - int(new_len)
+        if n_remove > 0:
+            try:
+                past_kv.crop(-n_remove)
+            except ValueError:
+                past_kv.crop(int(new_len))
+        return past_kv
     if hasattr(past_kv, "crop"):
-        past_kv.crop(new_len)
+        past_kv.crop(int(new_len))
         return past_kv
     # Legacy tuple of (k, v) per layer
     cropped = []
