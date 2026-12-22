@@ -164,8 +164,8 @@ class StandaloneRVQMoEBlock(nn.Module):
                 final_hidden.index_add_(0, tok_idx, y_e.to(final_hidden.dtype))
             out = final_hidden.view(orig_shape)
 
-        # Match HF OlmoeSparseMoeBlock return signature (tuple (hidden_states, router_logits) or tensor)
-        return out, router_logits
+        # Match transformers v5 OlmoeSparseMoeBlock return signature (returns hidden_states tensor directly)
+        return out
 
 
 def load_standalone_rvq_olmoe(
