@@ -458,12 +458,13 @@ def run_experiment6(
     per_seq_ppl_rows: List[Dict[str, Any]] = []
     policy_metrics: Dict[str, Dict[str, Any]] = {}
 
-    def _eval_and_record(pname: str, st_list: List[int], controller_ref: LayerWiseMixedPrecisionController) -> None:
-        controller_ref.apply_policy(st_list)
+    def _eval_and_record(pname: str, st_list: List[int], controller_ref: Optional[LayerWiseMixedPrecisionController], override_mb: Optional[float] = None) -> None:
+        if controller_ref is not None:
+            controller_ref.apply_policy(st_list)
         lp_t, top_t, nll_t = _eval_windows_logprobs(model, splits["test_windows"], device)
         kl_t = _kl_vec(test_lp_bf16, lp_t)
         seq_nlls, full_nll, full_ppl = _eval_per_seq_nll(model, splits["test_ppl_batches"], device)
-        mb = controller_ref.policy_storage_mb(st_list)
+        mb = override_mb if override_mb is not None else controller_ref.policy_storage_mb(st_list)
 
         for ci in range(kl_t.numel()):
             per_sample_win_rows.append({
@@ -497,11 +498,16 @@ def run_experiment6(
         _eval_and_record(pname, st_list, ctrl)
 
     # STEP 3 (Exp6-B): Sequential Quantized-Input Error Compensation on LocalSwap-3.0 (0 extra bytes!)
+    # Offload all 16 packed RVQ states to CPU before SeqFT so L4 (22 GiB) has ~4+ GiB headroom for autograd!
     print(f"\n=== EXP6-B: Sequential Error-Aware Codebook FT on LocalSwap-3.0 ({seq_ft_steps} steps/layer, 0 extra bytes) ===")
     t_seq = time.perf_counter()
-    seq_states = list(layer_states)
-    ctrl_seq = LayerWiseMixedPrecisionController(moe_blocks, seq_states)
-    ctrl_seq.apply_policy(cur_stages)
+    ctrl.apply_policy(cur_stages)
+    seq_policy_mb = ctrl.policy_storage_mb(cur_stages)
+    seq_states_cpu = [_pack_state_to_cpu(st) for st in layer_states]
+    del layer_states, ctrl
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     for l_idx in range(L):
         _, blk, kind = moe_blocks[l_idx]
@@ -517,25 +523,28 @@ def run_experiment6(
         h.remove()
 
         y_targets = [y for _, y in layer_ios_bf16[l_idx]]
+        cur_layer_gpu = _unpack_state_to_device(seq_states_cpu[l_idx], device)
         updated_st = _sequential_ft_single_layer(
-            blk, kind, seq_states[l_idx], cur_stages[l_idx], captured_x, y_targets,
+            blk, kind, cur_layer_gpu, cur_stages[l_idx], captured_x, y_targets,
             ft_steps=seq_ft_steps, lr=2e-3, device=device,
         )
-        seq_states[l_idx] = updated_st
-        ctrl_seq.layer_states[l_idx] = updated_st
-        ctrl_seq.current_stages[l_idx] = -1  # force rematerialization of updated weights
-        ctrl_seq.set_layer_stage(l_idx, cur_stages[l_idx])
+        # Materialize updated layer directly into model and offload packed state back to CPU
+        LayerWiseMixedPrecisionController([moe_blocks[l_idx]], [updated_st]).set_layer_stage(0, cur_stages[l_idx])
+        seq_states_cpu[l_idx] = _pack_state_to_cpu(updated_st)
+        del cur_layer_gpu, updated_st, captured_x
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if l_idx % 4 == 0 or l_idx == L - 1:
             print(f"  [SeqFT L{l_idx:02d}/{L-1:02d}] stage={cur_stages[l_idx]} ({cur_stages[l_idx]*2}-bit) compensated ({time.perf_counter()-t_seq:.1f}s)")
 
-    _eval_and_record("SeqFT-LocalSwap-3.0", list(cur_stages), ctrl_seq)
+    _eval_and_record("SeqFT-LocalSwap-3.0", list(cur_stages), None, override_mb=seq_policy_mb)
 
     # Save persisted SeqFT winning 3.0-bit checkpoint as well!
     seq_ckpt_path = ckpt_file.with_name(ckpt_file.stem + "_seqft_3b.pt")
     torch.save({
         "model_name": model_name, "model_revision": model_rev, "seed": seed,
         "layers_4bit": sorted(cur_4bit), "stage_list": cur_stages,
-        "layers": [_pack_state_to_cpu(st) for st in seq_states],
+        "layers": seq_states_cpu,
     }, seq_ckpt_path)
 
     # Paired 20,000-Bootstrap CIs vs Robust-3.0 and Uniform-4 on per-sequence NLL & per-window KL
