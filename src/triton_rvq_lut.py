@@ -246,3 +246,124 @@ def rvq_lut_moe_gemv(
         num_warps=4,
     )
     return out
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _triton_rvq_lut_moe_batched_x_gemv_kernel(
+        # Precomputed LUT tables per active expert: (K_act, K_vec, 256)
+        T1_ptr,
+        T2_ptr,
+        # Coalesced uint8 index planes: (E, K_vec, N)
+        idx1_ptr,
+        idx2_ptr,
+        # Per-expert base output y_base: (K_act, N) fp32, scales: (E, N) fp16
+        y_base_ptr,
+        scales_ptr,
+        expert_ids_ptr,
+        out_ptr,
+        N,
+        K_vec,
+        stride_t_e,
+        stride_t_kv,
+        stride_idx_e,
+        stride_idx_kv,
+        stride_idx_n,
+        stride_yb_e,
+        stride_yb_n,
+        stride_s_e,
+        stride_s_n,
+        stride_o_e,
+        stride_o_n,
+        NUM_STAGES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_KV: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_e = tl.program_id(1)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        e_id = tl.load(expert_ids_ptr + pid_e).to(tl.int64)
+        base_idx_off = e_id * stride_idx_e + offs_n[None, :] * stride_idx_n
+        base_t_off = pid_e * stride_t_e
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for kv_start in range(0, K_vec, BLOCK_KV):
+            offs_kv = kv_start + tl.arange(0, BLOCK_KV)
+            mask_kv = offs_kv < K_vec
+            mask_2d = mask_kv[:, None] & mask_n[None, :]
+
+            idx_off = base_idx_off + offs_kv[:, None] * stride_idx_kv
+            t_row_off = base_t_off + offs_kv[:, None] * stride_t_kv
+
+            i1 = tl.load(idx1_ptr + idx_off, mask=mask_2d, other=0).to(tl.int32)
+            v1 = tl.load(T1_ptr + t_row_off + i1, mask=mask_2d, other=0.0).to(tl.float32)
+            acc += tl.sum(v1, axis=0)
+
+            if NUM_STAGES >= 2:
+                i2 = tl.load(idx2_ptr + idx_off, mask=mask_2d, other=0).to(tl.int32)
+                v2 = tl.load(T2_ptr + t_row_off + i2, mask=mask_2d, other=0.0).to(tl.float32)
+                acc += tl.sum(v2, axis=0)
+
+        y_base = tl.load(y_base_ptr + pid_e * stride_yb_e + offs_n * stride_yb_n, mask=mask_n, other=0.0).to(tl.float32)
+        s = tl.load(scales_ptr + e_id * stride_s_e + offs_n * stride_s_n, mask=mask_n, other=0.0).to(tl.float32)
+        y = y_base + s * acc
+        tl.store(out_ptr + pid_e * stride_o_e + offs_n * stride_o_n, y, mask=mask_n)
+
+
+def rvq_lut_moe_batched_x_gemv(
+    x_per_expert: torch.Tensor,    # (K_act, K)
+    expert_ids: torch.Tensor,      # (K_act,)
+    w_base: torch.Tensor,          # (N, K)
+    idx1_col: torch.Tensor,        # (E, K_vec, N) uint8
+    C1: torch.Tensor,              # (256, 4) fp16
+    scales: torch.Tensor,          # (E, N) fp16
+    num_stages: int = 2,
+    idx2_col: Optional[torch.Tensor] = None,
+    C2: Optional[torch.Tensor] = None,
+    block_n: int = 64,
+    block_kv: int = 32,
+) -> torch.Tensor:
+    """Single-launch Triton GEMV where each active expert has its own input vector (e.g., MoE down_proj)."""
+    if not (HAS_TRITON and x_per_expert.is_cuda):
+        outs = []
+        for k_i in range(x_per_expert.shape[0]):
+            outs.append(
+                rvq_lut_moe_gemv_ref(
+                    x_per_expert[k_i], expert_ids[k_i : k_i + 1], w_base, idx1_col, C1, scales,
+                    num_stages=num_stages, idx2_col=idx2_col, C2=C2,
+                )[0]
+            )
+        return torch.stack(outs, dim=0)
+
+    K_act, K = x_per_expert.shape
+    K_vec = K // 4
+    N = w_base.shape[0]
+    y_base = F.linear(x_per_expert, w_base).to(dtype=torch.float32).contiguous()  # (K_act, N)
+    x_vec = x_per_expert.to(dtype=C1.dtype).view(K_act, K_vec, 4)
+    T1 = torch.matmul(x_vec, C1.t()).contiguous()  # (K_act, K_vec, 256)
+    T2 = torch.matmul(x_vec, C2.t()).contiguous() if (num_stages >= 2 and C2 is not None) else T1
+
+    out = torch.empty((K_act, N), device=x_per_expert.device, dtype=x_per_expert.dtype)
+    exp_i32 = expert_ids.to(dtype=torch.int32).contiguous()
+    grid = (triton.cdiv(N, block_n), K_act)
+    _triton_rvq_lut_moe_batched_x_gemv_kernel[grid](
+        T1, T2,
+        idx1_col,
+        idx2_col if idx2_col is not None else idx1_col,
+        y_base, scales, exp_i32, out,
+        N, K_vec,
+        T1.stride(0), T1.stride(1),
+        idx1_col.stride(0), idx1_col.stride(1), idx1_col.stride(2),
+        y_base.stride(0), y_base.stride(1),
+        scales.stride(0), scales.stride(1),
+        out.stride(0), out.stride(1),
+        NUM_STAGES=num_stages,
+        BLOCK_N=block_n,
+        BLOCK_KV=block_kv,
+        num_warps=4,
+    )
+    return out
