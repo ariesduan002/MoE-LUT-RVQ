@@ -331,61 +331,72 @@ def run_exp_s1(
             layer_jacc = [[] for _ in range(L)]
             layer_verify_uniq = [[] for _ in range(L)]
 
+            # Lockstep across all prompts: 1 weight swap per round across all active prompts (8x faster, 100% pure Batch=1 KV caches!)
+            p_states: List[Dict[str, Any]] = []
+            # Prefill Target (4-bit Top-8) for all prompts in one weight phase
+            ctrl.apply_policy([2] * L)
+            _set_moe_topk(moe_blocks, target_topk)
             for p_idx, p_ids in enumerate(prompts):
                 seq = p_ids.to(device)
-                gen_tokens: List[int] = []
-                # Prefill Target & Draft KV caches with prompt
+                router_cap.clear()
                 if not use_mock:
-                    ctrl.apply_policy([2] * L)
-                    _set_moe_topk(moe_blocks, target_topk)
-                    router_cap.clear()
                     t_logits, t_kv = _forward_with_cache(model, seq, None, use_mock=False)
                     first_tok = int(t_logits[0, -1].argmax().item())
-                    gen_tokens.append(first_tok)
-                    # Prefill Draft KV cache with prompt
-                    ctrl.apply_policy([1] * L)
-                    _set_moe_topk(moe_blocks, d_topk)
-                    router_cap.clear()
-                    _, d_kv = _forward_with_cache(model, seq, None, use_mock=False)
-                    prefix_len = seq.shape[1]  # prompt tokens already in both caches
-                    last_accepted_tok = first_tok
+                    p_states.append({
+                        "p_idx": p_idx, "seq": seq, "gen_tokens": [first_tok],
+                        "t_kv": t_kv, "d_kv": None, "prefix_len": seq.shape[1],
+                        "last_accepted_tok": first_tok, "sync_draft_tok": None, "round_idx": 0,
+                    })
                 else:
-                    ctrl.apply_policy([2] * L)
-                    _set_moe_topk(moe_blocks, target_topk)
                     t_logits, _ = _forward_with_cache(model, seq, None, use_mock=True)
                     first_tok = int(t_logits[0, -1].argmax().item())
-                    gen_tokens.append(first_tok)
-                    seq = torch.cat([seq, torch.tensor([[first_tok]], device=device, dtype=torch.long)], dim=1)
-                    t_kv, d_kv = None, None
-                    prefix_len = seq.shape[1]
-                    last_accepted_tok = first_tok
+                    seq2 = torch.cat([seq, torch.tensor([[first_tok]], device=device, dtype=torch.long)], dim=1)
+                    p_states.append({
+                        "p_idx": p_idx, "seq": seq2, "gen_tokens": [first_tok],
+                        "t_kv": None, "d_kv": None, "prefix_len": seq2.shape[1],
+                        "last_accepted_tok": first_tok, "sync_draft_tok": None, "round_idx": 0,
+                    })
 
-                round_idx = 0
-                while len(gen_tokens) < max_new_tokens:
-                    cur_k = min(K, max_new_tokens - len(gen_tokens))
-                    # --- DRAFT PHASE (2-bit, cur_k autoregressive steps) ---
-                    ctrl.apply_policy([1] * L)
-                    _set_moe_topk(moe_blocks, d_topk)
+            # Prefill Draft (2-bit Top-d_topk) for all prompts in one weight phase
+            if not use_mock:
+                ctrl.apply_policy([1] * L)
+                _set_moe_topk(moe_blocks, d_topk)
+                for ps in p_states:
+                    router_cap.clear()
+                    _, ps["d_kv"] = _forward_with_cache(model, ps["seq"], None, use_mock=False)
+
+            while any(len(ps["gen_tokens"]) < max_new_tokens for ps in p_states):
+                active = [ps for ps in p_states if len(ps["gen_tokens"]) < max_new_tokens]
+                # --- DRAFT PHASE (2-bit, once for all active prompts) ---
+                ctrl.apply_policy([1] * L)
+                _set_moe_topk(moe_blocks, d_topk)
+                round_draft_data: Dict[int, Tuple[int, List[int], List[List[set]]]] = {}
+                for ps in active:
+                    if not use_mock and ps["sync_draft_tok"] is not None:
+                        sync_in = torch.tensor([[ps["sync_draft_tok"]]], device=device, dtype=torch.long)
+                        _, ps["d_kv"] = _forward_with_cache(model, sync_in, ps["d_kv"], use_mock=False)
+                        ps["sync_draft_tok"] = None
+
+                    cur_k = min(K, max_new_tokens - len(ps["gen_tokens"]))
                     draft_tokens: List[int] = []
-                    draft_experts_per_pos: List[List[set]] = [[] for _ in range(L)]  # [L][cur_k]
-                    cur_tok = last_accepted_tok
-                    mock_seq_d = seq.clone() if use_mock else None
+                    draft_experts_per_pos: List[List[set]] = [[] for _ in range(L)]
+                    cur_tok = ps["last_accepted_tok"]
+                    mock_seq_d = ps["seq"].clone() if use_mock else None
 
-                    for step_i in range(cur_k):
+                    for _ in range(cur_k):
                         router_cap.clear()
                         if device.type == "cuda":
                             torch.cuda.synchronize()
                         ts = time.perf_counter()
                         if not use_mock:
                             tok_in = torch.tensor([[cur_tok]], device=device, dtype=torch.long)
-                            d_logits, d_kv = _forward_with_cache(model, tok_in, d_kv, use_mock=False)
+                            d_logits, ps["d_kv"] = _forward_with_cache(model, tok_in, ps["d_kv"], use_mock=False)
                         else:
                             d_logits, _ = _forward_with_cache(model, mock_seq_d, None, use_mock=True)
                         if device.type == "cuda":
                             torch.cuda.synchronize()
                         draft_step_ms.append((time.perf_counter() - ts) * 1000.0)
 
-                        # Record Draft active experts for this step's input token
                         step_exps = router_cap.pop_last_positions(1)
                         for l_i in range(L):
                             draft_experts_per_pos[l_i].append(step_exps[l_i][0])
@@ -395,30 +406,31 @@ def run_exp_s1(
                         cur_tok = d_next
                         if use_mock:
                             mock_seq_d = torch.cat([mock_seq_d, torch.tensor([[d_next]], device=device, dtype=torch.long)], dim=1)
+                    round_draft_data[ps["p_idx"]] = (cur_k, draft_tokens, draft_experts_per_pos)
 
-                    # --- TARGET VERIFY PHASE (4-bit Top-8, parallel cur_k + 1 positions) ---
-                    ctrl.apply_policy([2] * L)
-                    _set_moe_topk(moe_blocks, target_topk)
-                    verify_input_list = [last_accepted_tok] + draft_tokens  # length cur_k + 1
+                # --- TARGET VERIFY PHASE (4-bit Top-8, once for all active prompts) ---
+                ctrl.apply_policy([2] * L)
+                _set_moe_topk(moe_blocks, target_topk)
+                for ps in active:
+                    cur_k, draft_tokens, draft_experts_per_pos = round_draft_data[ps["p_idx"]]
+                    verify_input_list = [ps["last_accepted_tok"]] + draft_tokens
                     router_cap.clear()
                     if device.type == "cuda":
                         torch.cuda.synchronize()
                     tv = time.perf_counter()
                     if not use_mock:
                         v_in = torch.tensor([verify_input_list], device=device, dtype=torch.long)
-                        v_logits, t_kv = _forward_with_cache(model, v_in, t_kv, use_mock=False)
-                        v_preds = v_logits[0].argmax(dim=-1).tolist()  # length cur_k + 1
+                        v_logits, ps["t_kv"] = _forward_with_cache(model, v_in, ps["t_kv"], use_mock=False)
+                        v_preds = v_logits[0].argmax(dim=-1).tolist()
                     else:
-                        mock_v_seq = torch.cat([seq, torch.tensor([draft_tokens], device=device, dtype=torch.long)], dim=1)
+                        mock_v_seq = torch.cat([ps["seq"], torch.tensor([draft_tokens], device=device, dtype=torch.long)], dim=1)
                         v_logits, _ = _forward_with_cache(model, mock_v_seq, None, use_mock=True)
                         v_preds = v_logits[0, -(cur_k + 1) :].argmax(dim=-1).tolist()
                     if device.type == "cuda":
                         torch.cuda.synchronize()
                     verify_ms.append((time.perf_counter() - tv) * 1000.0)
 
-                    # Extract Target active experts for all cur_k + 1 verified positions
                     target_exps_all = router_cap.pop_last_positions(cur_k + 1)
-                    # Measure overlap on the first cur_k positions (the exact same input tokens Draft ran on!)
                     round_recalls, round_uniqs = [], []
                     for l_i in range(L):
                         u_set = set()
@@ -439,7 +451,6 @@ def run_exp_s1(
                             layer_jacc[l_i].append(jacc)
                             round_recalls.append(rec)
 
-                    # Greedy acceptance check
                     n_acc = 0
                     for pos_i in range(cur_k):
                         agree = int(draft_tokens[pos_i] == v_preds[pos_i])
@@ -451,51 +462,43 @@ def run_exp_s1(
                             n_acc += 1
                         else:
                             break
-                    # Emit n_acc accepted draft tokens + 1 bonus/correction token from Target v_preds[n_acc]
                     emitted = draft_tokens[:n_acc] + [v_preds[n_acc]]
-                    if len(gen_tokens) + len(emitted) > max_new_tokens:
-                        emitted = emitted[: max_new_tokens - len(gen_tokens)]
-                    gen_tokens.extend(emitted)
+                    if len(ps["gen_tokens"]) + len(emitted) > max_new_tokens:
+                        emitted = emitted[: max_new_tokens - len(ps["gen_tokens"])]
+                    ps["gen_tokens"].extend(emitted)
                     all_accepted.append(n_acc)
 
-                    # Update KV caches cleanly to exact accepted prefix (excluding the newest last_accepted_tok which is fed next round)
                     if not use_mock:
-                        # KV cache overhead = extra Draft KV cache + temporary K speculative slots
-                        kv_delta_mbs.append(_kv_cache_bytes(d_kv) / (1024 ** 2))
-                        new_prefix_len = prefix_len + n_acc + 1  # includes old last_accepted_tok + n_acc accepted draft tokens
-                        t_kv = _crop_kv_cache(t_kv, new_prefix_len)
-                        d_kv = _crop_kv_cache(d_kv, new_prefix_len)
-                        # If all cur_k draft tokens were accepted, Draft KV cache is only at prefix_len + cur_k,
-                        # whereas new_prefix_len = prefix_len + cur_k + 1; feed the last accepted draft token to sync Draft KV!
-                        if n_acc == cur_k and len(gen_tokens) < max_new_tokens:
-                            ctrl.apply_policy([1] * L)
-                            _set_moe_topk(moe_blocks, d_topk)
-                            sync_tok = torch.tensor([[draft_tokens[-1]]], device=device, dtype=torch.long)
-                            _, d_kv = _forward_with_cache(model, sync_tok, d_kv, use_mock=False)
-                        prefix_len = new_prefix_len
-                        last_accepted_tok = emitted[-1]
+                        kv_delta_mbs.append(_kv_cache_bytes(ps["d_kv"]) / (1024 ** 2))
+                        new_prefix_len = ps["prefix_len"] + n_acc + 1
+                        ps["t_kv"] = _crop_kv_cache(ps["t_kv"], new_prefix_len)
+                        ps["d_kv"] = _crop_kv_cache(ps["d_kv"], new_prefix_len)
+                        if n_acc == cur_k and len(ps["gen_tokens"]) < max_new_tokens:
+                            ps["sync_draft_tok"] = draft_tokens[-1]
+                        ps["prefix_len"] = new_prefix_len
+                        ps["last_accepted_tok"] = emitted[-1]
                     else:
-                        seq = torch.cat([seq, torch.tensor([emitted], device=device, dtype=torch.long)], dim=1)
-                        last_accepted_tok = emitted[-1]
+                        ps["seq"] = torch.cat([ps["seq"], torch.tensor([emitted], device=device, dtype=torch.long)], dim=1)
+                        ps["last_accepted_tok"] = emitted[-1]
 
                     round_rows.append({
                         "draft_cfg": draft_label,
                         "K": K,
-                        "prompt_id": p_idx,
-                        "round": round_idx,
+                        "prompt_id": ps["p_idx"],
+                        "round": ps["round_idx"],
                         "cur_k": cur_k,
                         "accepted": n_acc,
                         "emitted": len(emitted),
                         "mean_expert_recall": round(float(np.mean(round_recalls)), 4),
                         "mean_verify_unique_experts": round(float(np.mean(round_uniqs)), 2),
                     })
-                    round_idx += 1
+                    ps["round_idx"] += 1
 
-                # Verify exact greedy parity vs pure Target 4-bit reference
-                ref_toks = target_refs[p_idx]
-                if gen_tokens == ref_toks:
+            for ps in p_states:
+                ref_toks = target_refs[ps["p_idx"]]
+                if ps["gen_tokens"] == ref_toks:
                     exact_matches += 1
-                for a, b in zip(gen_tokens, ref_toks):
+                for a, b in zip(ps["gen_tokens"], ref_toks):
                     total_tokens_checked += 1
                     if a == b:
                         exact_token_matches += 1

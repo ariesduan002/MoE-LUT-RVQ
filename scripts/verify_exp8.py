@@ -23,14 +23,14 @@ def main() -> None:
         seq_rows = list(csv.DictReader(io.StringIO(zf.read("per_seq_nll.csv").decode("utf-8-sig"))))
         win_rows = list(csv.DictReader(io.StringIO(zf.read("per_win_metrics.csv").decode("utf-8-sig"))))
 
-        assert len(summary) == 7, f"Expected 7 groups (A-G), got {len(summary)}"
-        expected_seq = 7 * (cfg["reg_n_seqs"] + cfg["new_n_seqs"])
-        expected_win = 7 * (cfg["reg_n_wins"] + cfg["new_n_wins"])
+        assert len(summary) == 9, f"Expected 9 groups (A-I), got {len(summary)}"
+        expected_seq = 9 * (cfg["reg_n_seqs"] + cfg["new_n_seqs"])
+        expected_win = 9 * (cfg["reg_n_wins"] + cfg["new_n_wins"])
         assert len(seq_rows) == expected_seq, f"Seq rows {len(seq_rows)} != {expected_seq}"
         assert len(win_rows) == expected_win, f"Win rows {len(win_rows)} != {expected_win}"
 
         print(
-            f"Exp8 Structure OK: {cfg['gpu']} L={cfg['num_layers']} groups=7 "
+            f"Exp8 Structure OK: {cfg['gpu']} L={cfg['num_layers']} groups=9 "
             f"seq_rows={len(seq_rows)} win_rows={len(win_rows)} "
             f"R_LUT={cfg['r_lut_new_pct']}% R_Scale={cfg['r_scale_new_pct']}% "
             f"peak_vram={cfg['peak_vram_gib']}GiB total={cfg['total_elapsed_sec']}s"

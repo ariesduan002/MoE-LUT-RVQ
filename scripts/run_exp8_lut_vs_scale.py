@@ -14,6 +14,8 @@ Groups (ALL start strictly fresh from persisted base checkpoint, NO recalibratio
   - E (Reused): 4-bit Uniform-4 base                 (olmoe_aw_rvq_24bit.pt)
   - F (Reused): 4-bit Uniform-4 SeqFT LUT+Scale      (olmoe_aw_rvq_exp7_D_seqft_u4.pt)
   - G (NEW)   : 4-bit Uniform-4 PlainFT LUT+Scale    (15 steps BF16-input)
+  - H (NEW)   : 3-bit Base + Closed-Form Per-Channel Affine (a*y + b, OLS, 0 grad steps)
+  - I (NEW)   : 3-bit PlainFT LUT+Scale + Closed-Form Per-Channel Affine (a*y + b, OLS, 0 grad steps)
 
 Evaluates all 7 groups on BOTH wt2_test_reg (64 seqs) and wt2_test_new (128 seqs),
 saves per-sequence NLL, per-window metrics, full-token Top-1, exact LUT/Scale byte sizes,
@@ -179,6 +181,68 @@ def _selective_ft_single_layer(
     return ProgressiveRVQLayerState(
         kind=kind, param_specs=packed_specs, device=device,
     ), lut_bytes, scale_bytes
+
+
+def _fit_closed_form_channel_affine(
+    moe_blocks: List[Tuple[str, nn.Module, str]],
+    layer_ios_bf16: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]],
+    device: torch.device,
+    ridge_eps: float = 1e-5,
+) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], int, float]:
+    """
+    KBVQ-MoE inspired closed-form per-channel affine compensation: y_hat = a * y_q + b.
+    Fits (a, b) in R^{d_model} per layer via closed-form OLS on calibration inputs (0 grad steps).
+    Returns (affine_params_per_layer, total_fp16_bytes, elapsed_sec).
+    """
+    t0 = time.perf_counter()
+    affine_params: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    total_bytes = 0
+    with torch.inference_mode():
+        for l_idx, (_, blk, _) in enumerate(moe_blocks):
+            yq_chunks, yb_chunks = [], []
+            for x_cpu, y_cpu in layer_ios_bf16[l_idx]:
+                out = blk(x_cpu.to(device))
+                yq = out[0] if isinstance(out, tuple) else out
+                yq_chunks.append(yq.float().reshape(-1, yq.shape[-1]))
+                yb_chunks.append(y_cpu.to(device).float().reshape(-1, y_cpu.shape[-1]))
+            yq_all = torch.cat(yq_chunks, dim=0)  # (N, D)
+            yb_all = torch.cat(yb_chunks, dim=0)  # (N, D)
+            mq = yq_all.mean(dim=0)
+            mb = yb_all.mean(dim=0)
+            dq = yq_all - mq
+            db = yb_all - mb
+            var_q = (dq * dq).mean(dim=0)
+            cov_qb = (dq * db).mean(dim=0)
+            a = cov_qb / (var_q + ridge_eps)
+            # Clamp extreme slopes for numerical stability on near-dead channels
+            a = torch.clamp(a, 0.2, 5.0)
+            b = mb - a * mq
+            a_fp16 = a.to(dtype=torch.float16).cpu()
+            b_fp16 = b.to(dtype=torch.float16).cpu()
+            affine_params.append((a_fp16, b_fp16))
+            total_bytes += (a_fp16.numel() + b_fp16.numel()) * 2
+    return affine_params, total_bytes, time.perf_counter() - t0
+
+
+def _attach_affine_hooks(
+    moe_blocks: List[Tuple[str, nn.Module, str]],
+    affine_params: List[Tuple[torch.Tensor, torch.Tensor]],
+    device: torch.device,
+) -> List[Any]:
+    handles = []
+    for l_idx, (_, blk, _) in enumerate(moe_blocks):
+        a_dev = affine_params[l_idx][0].to(device=device)
+        b_dev = affine_params[l_idx][1].to(device=device)
+        def _mk(a_t: torch.Tensor, b_t: torch.Tensor):
+            def _h(_m, _inp, out):
+                if isinstance(out, tuple):
+                    y = out[0]
+                    y_adj = (y.float() * a_t.float() + b_t.float()).to(y.dtype)
+                    return (y_adj,) + out[1:]
+                return (out.float() * a_t.float() + b_t.float()).to(out.dtype)
+            return _h
+        handles.append(blk.register_forward_hook(_mk(a_dev, b_dev)))
+    return handles
 
 
 def _run_plainft_ablation_group(
@@ -422,15 +486,39 @@ def run_experiment8(
     stage_timings["ft_G"] = round(t_g, 2)
     _record_group("G", "4b-PlainFT-LUT+Scale", 4, st_u4, mb_g, t_g, "new_4b_plainft_from_base")
 
+    print("\n=== STEP 5: Group H — 3b-Base + Closed-Form Per-Channel Affine (OLS, 0 grad steps) ===")
+    mb_h = _materialize_cpu_states_to_model(moe_blocks, base_states_cpu, st_ls3, device)
+    aff_h, aff_bytes_h, t_h = _fit_closed_form_channel_affine(moe_blocks, layer_ios_bf16, device)
+    stage_timings["ols_H"] = round(t_h, 2)
+    h_handles = _attach_affine_hooks(moe_blocks, aff_h, device)
+    _record_group("H", "3b-Base+AffineOLS", 3, st_ls3, mb_h + aff_bytes_h / (1024 ** 2), t_h, "new_ols_affine_on_base")
+    for hh in h_handles:
+        hh.remove()
+
+    print("\n=== STEP 6: Group I — 3b-PlainFT-LUT+Scale + Closed-Form Per-Channel Affine (OLS, 0 grad steps) ===")
+    mb_i = _materialize_cpu_states_to_model(moe_blocks, ls3_plain_cpu, st_ls3, device)
+    aff_i, aff_bytes_i, t_i = _fit_closed_form_channel_affine(moe_blocks, layer_ios_bf16, device)
+    stage_timings["ols_I"] = round(t_i, 2)
+    i_handles = _attach_affine_hooks(moe_blocks, aff_i, device)
+    _record_group("I", "3b-PlainFT+AffineOLS", 3, st_ls3, mb_i + aff_bytes_i / (1024 ** 2), t_i, "new_ols_affine_on_plainft")
+    for hh in i_handles:
+        hh.remove()
+
+    # Save affine OLS parameters cleanly
+    aff_ckpt = base_f.with_name("olmoe_aw_rvq_exp8_HI_affine_ols.pt")
+    torch.save({"H_affine_on_base": aff_h, "I_affine_on_plainft": aff_i, "affine_bytes": aff_bytes_h}, aff_ckpt)
+
     # Quick print of R_LUT & R_Scale on NEW test split
     by_id = {r["group_id"]: r for r in summary_rows}
     denom = max(by_id["A"]["new_nll"] - by_id["B"]["new_nll"], 1e-8)
     r_lut = (by_id["A"]["new_nll"] - by_id["C"]["new_nll"]) / denom
     r_scale = (by_id["A"]["new_nll"] - by_id["D"]["new_nll"]) / denom
     print(
-        f"\n[Exp8 Quick Retention on NEW split] R_LUT={r_lut*100:.1f}% ({lut_b_3/1024:.1f} KB) | "
+        f"\n[Exp8 Quick Summary on NEW split] R_LUT={r_lut*100:.1f}% ({lut_b_3/1024:.1f} KB) | "
         f"R_Scale={r_scale*100:.1f}% ({scale_b_3/1024**2:.2f} MB) | "
-        f"4b PlainFT NEW PPL={by_id['G']['new_ppl']:.3f} vs SeqFT={by_id['F']['new_ppl']:.3f}"
+        f"AffineOLS({aff_bytes_h/1024:.1f} KB): Base {by_id['A']['new_ppl']:.3f}->{by_id['H']['new_ppl']:.3f}, "
+        f"PlainFT {by_id['B']['new_ppl']:.3f}->{by_id['I']['new_ppl']:.3f} | "
+        f"4b PlainFT={by_id['G']['new_ppl']:.3f} vs SeqFT={by_id['F']['new_ppl']:.3f}"
     )
 
     peak_vram_gib = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2) if device.type == "cuda" else 0.0
@@ -467,9 +555,10 @@ def run_experiment8(
         "scale_bytes_3b": scale_b_3,
         "lut_bytes_4b": lut_b_4,
         "scale_bytes_4b": scale_b_4,
+        "affine_bytes_3b": aff_bytes_h,
         "r_lut_new_pct": round(r_lut * 100.0, 2),
         "r_scale_new_pct": round(r_scale * 100.0, 2),
-        "new_checkpoints": {"C": str(ckpt_c), "D": str(ckpt_d), "G": str(ckpt_g)},
+        "new_checkpoints": {"C": str(ckpt_c), "D": str(ckpt_d), "G": str(ckpt_g), "HI_affine": str(aff_ckpt)},
         "stage_timings_sec": stage_timings,
         "total_elapsed_sec": total_sec,
     }
