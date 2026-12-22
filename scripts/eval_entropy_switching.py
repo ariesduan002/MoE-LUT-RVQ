@@ -272,6 +272,59 @@ class ProgressiveRVQController:
         self._handles.clear()
 
 
+@torch.no_grad()
+def _estimate_layer_channel_weights(
+    mlp_block: nn.Module,
+    kind: str,
+    layer_io: List[Tuple[torch.Tensor, torch.Tensor]],
+    device: torch.device,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Compute per-input-channel activation saliency E[x^2] for (gate/up, down) projections."""
+    if not layer_io:
+        return None, None
+    # Gate/Up input saliency directly from captured MoE block inputs
+    x_list = [x.reshape(-1, x.shape[-1]).float() for x, _ in layer_io]
+    x_all = torch.cat(x_list, dim=0)  # (T, D)
+    in_w = x_all.pow(2).mean(dim=0).to(device)  # (D,)
+
+    # Down-proj input saliency from SiLU(gate(x)) * up(x) on a compact token subsample
+    down_w: Optional[torch.Tensor] = None
+    try:
+        x_sub = x_all[: min(128, x_all.shape[0])].to(device)  # (T_sub, D)
+        if kind == "fused_3d":
+            pdict = dict(mlp_block.experts.named_parameters(recurse=False))
+            for pname, p in pdict.items():
+                if "gate_up" in pname and p.ndim == 3 and p.shape[1] % 2 == 0 and p.shape[1] >= p.shape[2]:
+                    g, u = torch.chunk(p.data.to(device=device, dtype=torch.float32), 2, dim=1)
+                    # Sample up to 16 experts for fast, low-VRAM intermediate RMS estimate
+                    step = max(1, g.shape[0] // 16)
+                    g_s, u_s = g[::step], u[::step]
+                    h_g = torch.einsum("td,eid->tei", x_sub, g_s)
+                    h_u = torch.einsum("td,eid->tei", x_sub, u_s)
+                    h_mid = F.silu(h_g) * h_u
+                    down_w = h_mid.pow(2).mean(dim=(0, 1))  # (I,)
+                    break
+        else:
+            first_exp = mlp_block.experts[0]
+            if hasattr(first_exp, "gate_proj") and hasattr(first_exp, "up_proj"):
+                step = max(1, len(mlp_block.experts) // 16)
+                sq_acc = None
+                cnt = 0
+                for exp in mlp_block.experts[::step]:
+                    g_w = exp.gate_proj.weight.data.to(device=device, dtype=torch.float32)
+                    u_w = exp.up_proj.weight.data.to(device=device, dtype=torch.float32)
+                    h_mid = F.silu(F.linear(x_sub, g_w)) * F.linear(x_sub, u_w)
+                    s = h_mid.pow(2).mean(dim=0)
+                    sq_acc = s if sq_acc is None else (sq_acc + s)
+                    cnt += 1
+                if sq_acc is not None and cnt > 0:
+                    down_w = sq_acc / cnt
+    except Exception:
+        down_w = None
+
+    return in_w, down_w
+
+
 def _matryoshka_calibrate_compressed_layer(
     mlp_block: nn.Module,
     kind: str,
@@ -281,16 +334,24 @@ def _matryoshka_calibrate_compressed_layer(
     lr: float = 3e-3,
     lambda_2bit: float = 0.5,
     device: torch.device,
+    use_act_weight: bool = True,
 ) -> ProgressiveRVQLayerState:
     """Joint Matryoshka codebook calibration returning compact GPU-resident RVQ-LUT state."""
     param_specs: List[Dict[str, Any]] = []
     trainable_params: List[nn.Parameter] = []
+    in_w, down_w = (
+        _estimate_layer_channel_weights(mlp_block, kind, layer_io, device)
+        if use_act_weight
+        else (None, None)
+    )
 
-    def _quantize_one(W: torch.Tensor) -> Dict[str, Any]:
+    def _quantize_one(W: torch.Tensor, cw: Optional[torch.Tensor] = None) -> Dict[str, Any]:
         W_dev = W.detach().to(device=device, dtype=torch.float32)
         w_base = W_dev.mean(dim=0, keepdim=True)
         dW = W_dev - w_base
-        vq: VQCompressedTensor = quantize_tensor_vq_lut(dW, vec_dim=4, num_stages=2, num_iters=10)
+        vq: VQCompressedTensor = quantize_tensor_vq_lut(
+            dW, vec_dim=4, num_stages=2, num_iters=10, channel_weights=cw
+        )
 
         cbs = [nn.Parameter(cb.to(device=device, dtype=torch.float32)) for cb in vq.codebooks]
         idxs = [idx.to(device=device) for idx in vq.indices]
@@ -313,16 +374,18 @@ def _matryoshka_calibrate_compressed_layer(
             full_key = f"experts.{pname}"
             if "gate_up" in pname and param.shape[1] % 2 == 0 and param.shape[1] >= param.shape[2]:
                 g, u = torch.chunk(param.data, 2, dim=1)
-                param_specs.append({"key": full_key, "split": True, "g": _quantize_one(g), "u": _quantize_one(u)})
+                param_specs.append({"key": full_key, "split": True, "g": _quantize_one(g, in_w), "u": _quantize_one(u, in_w)})
             else:
-                param_specs.append({"key": full_key, "split": False, "q": _quantize_one(param.data)})
+                cw = down_w if (down_w is not None and param.shape[-1] == down_w.numel()) else in_w
+                param_specs.append({"key": full_key, "split": False, "q": _quantize_one(param.data, cw)})
     else:
         first_exp = mlp_block.experts[0]
         for attr in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"):
             sub = getattr(first_exp, attr, None)
             if isinstance(sub, nn.Linear):
                 stacked = torch.stack([getattr(e, attr).weight.data for e in mlp_block.experts], dim=0)
-                param_specs.append({"attr": attr, "q": _quantize_one(stacked)})
+                cw = down_w if ("down" in attr or attr == "w2") else in_w
+                param_specs.append({"attr": attr, "q": _quantize_one(stacked, cw)})
 
     def _build_override(num_stages: int) -> Dict[str, torch.Tensor]:
         overrides: Dict[str, torch.Tensor] = {}

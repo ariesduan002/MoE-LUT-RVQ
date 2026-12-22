@@ -45,6 +45,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.eval_entropy_switching import (
+    _estimate_layer_channel_weights,
     _extract_gsm8k_answer,
     _fast_dequant,
     _free_block_expert_weights,
@@ -207,14 +208,20 @@ def _train_stage3_residual_layer(
     ft_steps: int = 20,
     lr: float = 3e-3,
     device: torch.device,
+    use_act_weight: bool = True,
 ) -> Tuple[StageWiseTriLayerState, float]:
     """Freeze Stage 1 & 2 completely; quantize & fine-tune ONLY Stage-3 residual (C3, scale3)."""
     trainable_params: List[nn.Parameter] = []
     stage3_work: List[Dict[str, Any]] = []
     cos6_sum = 0.0
     cos6_cnt = 0
+    in_w, down_w = (
+        _estimate_layer_channel_weights(mlp_block, kind, layer_io, device)
+        if use_act_weight
+        else (None, None)
+    )
 
-    def _init_stage3(W_orig: torch.Tensor, q2: Dict[str, Any]) -> Dict[str, Any]:
+    def _init_stage3(W_orig: torch.Tensor, q2: Dict[str, Any], cw: Optional[torch.Tensor] = None) -> Dict[str, Any]:
         nonlocal cos6_sum, cos6_cnt
         W_dev = W_orig.detach().to(device=device, dtype=torch.float32)
         with torch.no_grad():
@@ -225,7 +232,9 @@ def _train_stage3_residual_layer(
                 q2["scales"].to(device), torch.float32,
             )
             r4 = W_dev - w4_hat
-            vq3: VQCompressedTensor = quantize_tensor_vq_lut(r4, vec_dim=4, num_stages=1, num_iters=10)
+            vq3: VQCompressedTensor = quantize_tensor_vq_lut(
+                r4, vec_dim=4, num_stages=1, num_iters=10, channel_weights=cw
+            )
             cb3_t = vq3.codebooks[0].to(device=device, dtype=torch.float32)
             idx3_t = vq3.indices[0].to(device=device)
             s3_t = vq3.row_scales.to(device=device, dtype=torch.float32)
@@ -257,19 +266,21 @@ def _train_stage3_residual_layer(
                 g, u = torch.chunk(W, 2, dim=1)
                 stage3_work.append({
                     "key": spec["key"], "split": True,
-                    "g": _init_stage3(g, spec["g"]),
-                    "u": _init_stage3(u, spec["u"]),
+                    "g": _init_stage3(g, spec["g"], in_w),
+                    "u": _init_stage3(u, spec["u"], in_w),
                 })
             else:
+                cw = down_w if (down_w is not None and W.shape[-1] == down_w.numel()) else in_w
                 stage3_work.append({
                     "key": spec["key"], "split": False,
-                    "q": _init_stage3(W, spec["q"]),
+                    "q": _init_stage3(W, spec["q"], cw),
                 })
     else:
         for spec in frozen_2stage_specs:
             attr = spec["attr"]
             stacked = torch.stack([getattr(e, attr).weight.data for e in mlp_block.experts], dim=0)
-            stage3_work.append({"attr": attr, "q": _init_stage3(stacked, spec["q"])})
+            cw = down_w if ("down" in attr or attr == "w2") else in_w
+            stage3_work.append({"attr": attr, "q": _init_stage3(stacked, spec["q"], cw)})
 
     def _build_stage3_override() -> Dict[str, torch.Tensor]:
         overrides: Dict[str, torch.Tensor] = {}

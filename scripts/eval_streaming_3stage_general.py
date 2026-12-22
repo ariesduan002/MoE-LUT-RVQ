@@ -160,6 +160,7 @@ def run_cross_arch_extrapolation(
     eval_batches: int = 16,
     batch_size: int = 4,
     seq_len: int = 256,
+    use_act_weight: bool = True,
     use_mock: bool = False,
 ) -> Dict[str, Any]:
     os.makedirs(output_dir, exist_ok=True)
@@ -292,11 +293,13 @@ def run_cross_arch_extrapolation(
 
         # Stage 1+2 Joint Matryoshka (2/4-bit)
         st2 = _matryoshka_calibrate_compressed_layer(
-            blk, kind, layer_ios[idx], ft_steps=ft_steps_2stage, lr=3e-3, lambda_2bit=0.5, device=device
+            blk, kind, layer_ios[idx], ft_steps=ft_steps_2stage, lr=3e-3, lambda_2bit=0.5,
+            device=device, use_act_weight=use_act_weight,
         )
         # Stage 3 Decoupled Residual (6-bit, Stage-Wise Frozen!)
         st3, c6 = _train_stage3_residual_layer(
-            blk, kind, st2.param_specs, layer_ios[idx], ft_steps=ft_steps_stage3, lr=3e-3, device=device
+            blk, kind, st2.param_specs, layer_ios[idx], ft_steps=ft_steps_stage3, lr=3e-3,
+            device=device, use_act_weight=use_act_weight,
         )
         # Free BF16 expert weights immediately so VRAM drops monotonically
         _free_block_expert_weights(blk, kind, st3)  # type: ignore[arg-type]
@@ -454,6 +457,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval_batches", type=int, default=16)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--seq_len", type=int, default=256)
+    parser.add_argument("--no_act_weight", action="store_true", help="Disable Activation-Weighted K-Means (ablation)")
     parser.add_argument("--mock", action="store_true")
     return parser.parse_args()
 
@@ -469,5 +473,6 @@ if __name__ == "__main__":
         eval_batches=args.eval_batches,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
+        use_act_weight=not args.no_act_weight,
         use_mock=args.mock,
     )

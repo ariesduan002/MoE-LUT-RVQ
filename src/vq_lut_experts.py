@@ -59,8 +59,9 @@ def _fit_kmeans_codebook(
     num_centroids: int = 256,
     num_iters: int = 15,
     seed: int = 42,
+    sample_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fast GPU/CPU K-Means clustering on `(N, vec_dim)` float32 sub-vectors."""
+    """Fast GPU/CPU (optionally activation-weighted) K-Means clustering on `(N, vec_dim)` float32."""
     N, D = samples.shape
     dev = samples.device
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -75,21 +76,40 @@ def _fit_kmeans_codebook(
     init_idx = torch.randperm(N, generator=gen)[:num_centroids].to(dev)
     centroids = samples[init_idx].clone()  # (K, D)
 
-    for _ in range(num_iters):
-        # Compute squared L2 distances in chunks to bound peak memory
-        dists = torch.cdist(samples, centroids, p=2.0)  # (N, K)
-        assign = dists.argmin(dim=-1)  # (N,)
+    if sample_weights is None:
+        for _ in range(num_iters):
+            dists = torch.cdist(samples, centroids, p=2.0)  # (N, K)
+            assign = dists.argmin(dim=-1)  # (N,)
 
-        counts = torch.bincount(assign, minlength=num_centroids).float().unsqueeze(-1)  # (K, 1)
-        sums = torch.zeros_like(centroids)
-        sums.index_add_(0, assign, samples)
+            counts = torch.bincount(assign, minlength=num_centroids).float().unsqueeze(-1)  # (K, 1)
+            sums = torch.zeros_like(centroids)
+            sums.index_add_(0, assign, samples)
 
-        non_empty = counts.squeeze(-1) > 0
-        centroids[non_empty] = sums[non_empty] / counts[non_empty]
-        if (~non_empty).any():
-            n_dead = int((~non_empty).sum().item())
-            reinit = samples[torch.randint(0, N, (n_dead,), generator=gen).to(dev)]
-            centroids[~non_empty] = reinit
+            non_empty = counts.squeeze(-1) > 0
+            centroids[non_empty] = sums[non_empty] / counts[non_empty]
+            if (~non_empty).any():
+                n_dead = int((~non_empty).sum().item())
+                reinit = samples[torch.randint(0, N, (n_dead,), generator=gen).to(dev)]
+                centroids[~non_empty] = reinit
+    else:
+        sw = sample_weights.float()  # (N, D)
+        sw_samples = sw * samples  # (N, D)
+        for _ in range(num_iters):
+            # Exact weighted squared L2: sum_d w_d (r_d - c_d)^2 = const - 2*(w*r)@C^T + w@(C^2)^T
+            d2 = -2.0 * (sw_samples @ centroids.t()) + (sw @ centroids.pow(2).t())
+            assign = d2.argmin(dim=-1)  # (N,)
+
+            w_sums = torch.zeros_like(centroids)
+            w_denoms = torch.zeros_like(centroids)
+            w_sums.index_add_(0, assign, sw_samples)
+            w_denoms.index_add_(0, assign, sw)
+
+            non_empty = w_denoms.sum(dim=-1) > 1e-8
+            centroids[non_empty] = w_sums[non_empty] / w_denoms[non_empty].clamp_min(1e-8)
+            if (~non_empty).any():
+                n_dead = int((~non_empty).sum().item())
+                reinit = samples[torch.randint(0, N, (n_dead,), generator=gen).to(dev)]
+                centroids[~non_empty] = reinit
 
     return centroids
 
@@ -99,14 +119,31 @@ def _assign_to_codebook(
     vectors: torch.Tensor,
     centroids: torch.Tensor,
     chunk_size: int = 262_144,
+    w_blocks: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Assign `(N, D)` float32 vectors to nearest centroid in `(K, D)` -> `(N,)` uint8."""
+    """Assign `(N, D)` float32 vectors to nearest centroid in `(K, D)` -> `(N,)` uint8.
+
+    When `w_blocks` `(num_blocks, D)` is provided, uses exact activation-weighted squared L2 distance.
+    """
     N = vectors.shape[0]
-    out = torch.empty(N, dtype=torch.uint8, device=vectors.device)
-    for start in range(0, N, chunk_size):
-        end = min(start + chunk_size, N)
-        dists = torch.cdist(vectors[start:end], centroids, p=2.0)
-        out[start:end] = dists.argmin(dim=-1).to(dtype=torch.uint8)
+    dev = vectors.device
+    out = torch.empty(N, dtype=torch.uint8, device=dev)
+    if w_blocks is None:
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            dists = torch.cdist(vectors[start:end], centroids, p=2.0)
+            out[start:end] = dists.argmin(dim=-1).to(dtype=torch.uint8)
+    else:
+        num_blocks = w_blocks.shape[0]
+        c_t = centroids.t()
+        c2_t = centroids.pow(2).t()
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            v = vectors[start:end]
+            blk_idx = torch.arange(start, end, device=dev) % num_blocks
+            w = w_blocks[blk_idx]
+            d2 = -2.0 * ((v * w) @ c_t) + (w @ c2_t)
+            out[start:end] = d2.argmin(dim=-1).to(dtype=torch.uint8)
     return out
 
 
@@ -120,8 +157,13 @@ def quantize_tensor_vq_lut(
     num_iters: int = 12,
     max_kmeans_samples: int = 65_536,
     seed: int = 42,
+    channel_weights: Optional[torch.Tensor] = None,
 ) -> VQCompressedTensor:
-    """Compress an arbitrary `(..., M, N)` tensor into shared codebook(s) + uint8 LUT indices."""
+    """Compress an arbitrary `(..., M, N)` tensor into shared codebook(s) + uint8 LUT indices.
+
+    If `channel_weights` (shape `(N,)`, e.g., per-input-channel E[x^2]) is provided,
+    performs exact Activation-Weighted K-Means & assignment (AW-RVQ-LUT) with 0 extra bytes.
+    """
     orig_shape = tuple(tensor.shape)
     dev = tensor.device
     t = tensor.float()
@@ -141,6 +183,16 @@ def quantize_tensor_vq_lut(
     N_total = residual.shape[0]
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
+    # Prepare normalized 4D activation-saliency weights if provided
+    w_blocks: Optional[torch.Tensor] = None
+    if channel_weights is not None and channel_weights.numel() == last_dim:
+        cw = channel_weights.detach().to(device=dev, dtype=torch.float32).reshape(last_dim)
+        cw = cw / cw.mean().clamp_min(1e-8)
+        cw = cw.clamp(min=1e-4, max=1e4)
+        if pad > 0:
+            cw = torch.nn.functional.pad(cw, (0, pad), value=0.0)
+        w_blocks = cw.view(num_blocks, vec_dim)
+
     codebooks: List[torch.Tensor] = []
     indices_list: List[torch.Tensor] = []
 
@@ -148,11 +200,22 @@ def quantize_tensor_vq_lut(
         if N_total > max_kmeans_samples:
             sample_idx = torch.randperm(N_total, generator=gen)[:max_kmeans_samples].to(dev)
             samples = residual[sample_idx]
+            s_weights = w_blocks[sample_idx % num_blocks] if w_blocks is not None else None
         else:
             samples = residual
+            if w_blocks is not None:
+                s_weights = w_blocks[torch.arange(N_total, device=dev) % num_blocks]
+            else:
+                s_weights = None
 
-        cb = _fit_kmeans_codebook(samples, num_centroids=num_centroids, num_iters=num_iters, seed=seed + stage)
-        idx_flat = _assign_to_codebook(residual, cb)
+        cb = _fit_kmeans_codebook(
+            samples,
+            num_centroids=num_centroids,
+            num_iters=num_iters,
+            seed=seed + stage,
+            sample_weights=s_weights,
+        )
+        idx_flat = _assign_to_codebook(residual, cb, w_blocks=w_blocks)
         recon = cb[idx_flat.long()]
         residual = residual - recon
 
